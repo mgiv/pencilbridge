@@ -48,7 +48,7 @@ capture and mouse input.
 - **WSL2 note:** default WSLg mounts `/tmp/.X11-unix` read-only, so a locally
   started `Xvfb` cannot create a Unix socket there. Start Xvfb with TCP and use
   `DISPLAY=127.0.0.1:99` (with `-listen tcp -ac`) for the opt-in tests, as
-  described in `CONTRIBUTING.md`.
+  described in `AGENTS.md`.
 - **Build dependencies:** besides Rust 1.99.1, the build needs CMake and NASM
   for TurboJPEG's SIMD build, and the usual winit/wgpu X11/Wayland/EGL
   development packages (listed in the README and CI workflow).
@@ -134,4 +134,4 @@ press/release. A backend that cannot inject input should return a descriptive
   (Xvfb). Never move the pointer in default test runs.
 - Add the OS to the CI matrix (`.github/workflows/ci.yml`) with the needed build
   packages and display server setup.
-- Update the README support matrix, this document and `CHANGELOG.md`.
+- Update the README support matrix and this document.

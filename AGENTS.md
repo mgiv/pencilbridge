@@ -85,7 +85,7 @@ WSL2 is a supported way to build/test the Linux backend on a Windows host. Use a
 
 ## Docs and release hygiene
 
-- Update `README.md`, `docs/PROTOCOL.md` (wire changes), `docs/PLATFORMS.md` (backend status) and `CHANGELOG.md` when behavior, CLI flags, env vars, protocol or platform support changes.
+- Update `README.md`, `docs/PROTOCOL.md` (wire changes) and `docs/PLATFORMS.md` (backend status) when behavior, CLI flags, env vars, protocol or platform support changes.
 - Keep user-facing text accurate: don't claim raw memory/speed gains without a benchmark or measurement, and note which platform was actually tested.
 - Do not commit capture surfaces, private desktop screenshots, pairing codes, local paths or machine-specific secrets. Use the placeholder pairing code `TEST12` only in tests/scripts.
 

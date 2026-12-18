@@ -123,7 +123,7 @@ The complete byte layouts, message fields, band compositing rules, lag recovery 
 
 ### Security and limits
 
-- Pairing code: six characters from an unambiguous alphabet, required by the WebSocket upgrade; static files and `/health` are unauthenticated. The code is stored in the tablet browser's `localStorage`; scanning the QR link saves it automatically. **LAN only:** there is no TLS or rate limiting, so do not expose port 8770 to the internet; use it on a trusted home/office network. See [SECURITY.md](SECURITY.md).
+- Pairing code: six characters from an unambiguous alphabet, required by the WebSocket upgrade; static files and `/health` are unauthenticated. The code is stored in the tablet browser's `localStorage`; scanning the QR link saves it automatically. **LAN only:** there is no TLS or rate limiting, so do not expose port 8770 to the internet; use it on a trusted home/office network.
 - Input is real mouse input: mouse buttons and absolute pointer movement (Apple Pencil tip = left click by default, stylus eraser button = right click). Pressure and pointer type are sent and shown in the UI, but the Windows and X11 mouse-injection paths have no pressure channel, so pressure-sensitive brushes see mouse input. Pressure/tilt via platform pen APIs is not implemented yet.
 - Hover cursor requires an Apple Pencil hover-capable iPad (M2/M4 iPad Pro or newer); it can be turned off in Setup. On other tablets/iPads the pointer moves on touch/drag.
 - Apple Pencil single-tap interaction works like a click. Drawing apps that capture the pointer receive drags/curves; the browser client sends coalesced pointer samples when Safari provides them.
@@ -212,10 +212,10 @@ scripts/install-start-menu.ps1  Windows Start Menu shortcut
 scripts/allow-firewall.ps1    Windows firewall repair (removes stale Block rules, adds TCP 8770 allow)
 scripts/install-linux-desktop.sh  Linux .desktop entry + icon installer
 scripts/smoke.mjs  live HTTP/WS smoke test
-.github/           CI workflow (Windows + Linux/Xvfb), issue and PR templates
+.github/           CI workflow (Windows + Linux/Xvfb)
 ```
 
-Rune is pre-release and pinned to `c92399f51528be7fd49a7d9937865f9037f44337` with the patch block from its README. Run the desktop app from a **release** build for smooth streaming; debug builds are only intended for tests/headless snapshots. (Generic resize/JPEG paths are monomorphized into the app crate, so an unoptimized dev build is much slower at full-resolution resizing.) See [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/PLATFORMS.md](docs/PLATFORMS.md) for architecture, backend and contribution details.
+Rune is pre-release and pinned to `c92399f51528be7fd49a7d9937865f9037f44337` with the patch block from its README. Run the desktop app from a **release** build for smooth streaming; debug builds are only intended for tests/headless snapshots. (Generic resize/JPEG paths are monomorphized into the app crate, so an unoptimized dev build is much slower at full-resolution resizing.) See [AGENTS.md](AGENTS.md) and [docs/PLATFORMS.md](docs/PLATFORMS.md) for architecture, invariants and backend details.
 
 ## Troubleshooting
 
@@ -228,10 +228,6 @@ Rune is pre-release and pinned to `c92399f51528be7fd49a7d9937865f9037f44337` wit
 - **Port already in use** — set `PENCILBRIDGE_PORT` to a free port. Fatal startup errors in the Windows release build also show a native message box; on Linux they are printed to stderr.
 - **Closed the window but the server is still up** — that is the tray mode: click the PencilBridge tray icon (under the hidden-icons chevron on Windows 11 if not promoted) to reopen, or choose **Quit PencilBridge** from its menu to stop.
 - **The app says “Sleeping”** — normal after 10 s with no tablet connected: capture, encoding and preview work are paused to save CPU, GPU and memory. Open PencilBridge on the tablet (or reconnect it) and the stream wakes automatically with a fresh full frame; no need to restart the PC app.
-
-## Contributing
-
-Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) (architecture, invariants and how to add a platform backend) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Please report security issues privately as described in [SECURITY.md](SECURITY.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
