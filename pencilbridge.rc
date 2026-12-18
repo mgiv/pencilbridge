@@ -1,0 +1,32 @@
+// Windows resources embedded in pencilbridge.exe: the application icon and version info.
+// Compiled by build.rs (embed-resource -> rc.exe); icon resource id 1 is the one Rune loads.
+
+1 ICON "assets\\icon.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEFLAGSMASK 0x3f
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0x0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "PencilBridge"
+      VALUE "FileDescription", "PencilBridge - wireless drawing tablet for your PC"
+      VALUE "FileVersion", "0.1.0"
+      VALUE "InternalName", "pencilbridge"
+      VALUE "OriginalFilename", "pencilbridge.exe"
+      VALUE "ProductName", "PencilBridge"
+      VALUE "ProductVersion", "0.1.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

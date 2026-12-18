@@ -1,0 +1,67 @@
+name: Bug report
+description: Report something that does not work in PencilBridge
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please do not include private screen captures, pairing codes from a machine you share, or security-sensitive details. For security issues see SECURITY.md.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system / session
+      options:
+        - Windows 10/11
+        - Linux — X11 session
+        - Linux — XWayland session
+        - Linux — Wayland (native)
+        - Other (describe below)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: PencilBridge version or commit
+      placeholder: "v0.1.0 or commit SHA"
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Tablet / browser
+      placeholder: "e.g. iPad Air + Safari, Android tablet + Chrome, desktop browser"
+  - type: input
+    id: displays
+    attributes:
+      label: Display setup
+      placeholder: "e.g. 1920x1080 primary + 1440x900 secondary; monitor selected; preset"
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start PencilBridge with ...
+        2. Open the pairing link on ...
+        3. ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / screenshots
+      description: Console output, error text, or sanitized screenshots if useful.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I am running PencilBridge on a trusted LAN and have not exposed port 8770 to the internet.
+          required: true

@@ -1,0 +1,870 @@
+//! Mouse input injection and Apple Pencil activity tracking.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use crate::monitors::MonitorInfo;
+
+// Platform-neutral mouse event flags. The numeric values intentionally match
+// the Windows SendInput MOUSEEVENTF_* constants so the Windows backend can pass
+// them straight through; the Linux backend decodes the same bits for XTest.
+pub const FLAG_MOVE: u32 = 0x0001;
+pub const FLAG_LEFTDOWN: u32 = 0x0002;
+pub const FLAG_LEFTUP: u32 = 0x0004;
+pub const FLAG_RIGHTDOWN: u32 = 0x0008;
+pub const FLAG_RIGHTUP: u32 = 0x0010;
+pub const FLAG_MIDDLEDOWN: u32 = 0x0020;
+pub const FLAG_MIDDLEUP: u32 = 0x0040;
+pub const FLAG_VIRTUALDESK: u32 = 0x4000;
+pub const FLAG_ABSOLUTE: u32 = 0x8000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl MouseButton {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.unwrap_or("left").to_ascii_lowercase().as_str() {
+            "right" => Self::Right,
+            "middle" => Self::Middle,
+            _ => Self::Left,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
+
+    pub fn down_flag(self) -> u32 {
+        match self {
+            Self::Left => FLAG_LEFTDOWN,
+            Self::Right => FLAG_RIGHTDOWN,
+            Self::Middle => FLAG_MIDDLEDOWN,
+        }
+    }
+
+    pub fn up_flag(self) -> u32 {
+        match self {
+            Self::Left => FLAG_LEFTUP,
+            Self::Right => FLAG_RIGHTUP,
+            Self::Middle => FLAG_MIDDLEUP,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PointerKind {
+    Pen,
+    Mouse,
+    Touch,
+    Unknown,
+}
+
+impl PointerKind {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.unwrap_or("").to_ascii_lowercase().as_str() {
+            "pen" => Self::Pen,
+            "mouse" => Self::Mouse,
+            "touch" => Self::Touch,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pen => "Apple Pencil",
+            Self::Mouse => "Mouse",
+            Self::Touch => "Touch",
+            Self::Unknown => "Pointer",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerAction {
+    Down,
+    Move,
+    Up,
+    Hover,
+    Cancel,
+}
+
+impl PointerAction {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "down" => Some(Self::Down),
+            "move" => Some(Self::Move),
+            "up" => Some(Self::Up),
+            "hover" => Some(Self::Hover),
+            "cancel" => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+
+    pub fn releases(self) -> bool {
+        matches!(self, Self::Up | Self::Cancel)
+    }
+}
+
+/// One low-level mouse event: flags plus normalized absolute coordinates
+/// (0..65535 across the virtual desktop when FLAG_ABSOLUTE is set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseEvent {
+    pub flags: u32,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+/// Platform mouse backend, abstracted so state transitions can be unit tested
+/// and so each OS only implements event injection and the virtual-screen rect.
+pub trait MouseSink: Send + Sync {
+    fn send(&self, events: &[MouseEvent]) -> Result<(), String>;
+    /// Virtual screen rectangle: left, top, width, height.
+    fn virtual_screen(&self) -> (i32, i32, i32, i32);
+}
+
+#[cfg(target_os = "windows")]
+#[path = "input_windows.rs"]
+mod backend;
+#[cfg(target_os = "linux")]
+#[path = "input_linux.rs"]
+mod backend;
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[path = "input_unsupported.rs"]
+mod backend;
+
+/// Convert a monitor pixel to the 0..65535 absolute coordinate space of the
+/// whole virtual desktop (used with MOUSEEVENTF_VIRTUALDESK).
+pub fn to_virtual_absolute(px: i32, py: i32, virtual_rect: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (vx, vy, vw, vh) = virtual_rect;
+    let x = norm_axis(px, vx, vw);
+    let y = norm_axis(py, vy, vh);
+    (x, y)
+}
+
+fn norm_axis(value: i32, origin: i32, size: i32) -> i32 {
+    if size <= 1 {
+        return 0;
+    }
+    let rel = (value as i64 - origin as i64).clamp(0, size as i64 - 1);
+    let norm = ((rel * 65535 + ((size as i64 - 1) / 2)) / (size as i64 - 1)).clamp(0, 65535);
+    norm as i32
+}
+
+fn move_event(flags: u32, nx: i32, ny: i32) -> MouseEvent {
+    MouseEvent {
+        flags: flags | FLAG_MOVE | FLAG_ABSOLUTE | FLAG_VIRTUALDESK,
+        dx: nx,
+        dy: ny,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PenSnapshot {
+    pub has_position: bool,
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub active: bool,
+    pub down: bool,
+    pub pressure: f32,
+    pub pointer: PointerKind,
+    pub button: MouseButton,
+    pub age_ms: u64,
+}
+
+impl Default for PenSnapshot {
+    fn default() -> Self {
+        Self {
+            has_position: false,
+            x: 0.5,
+            y: 0.5,
+            vx: 0.0,
+            vy: 0.0,
+            active: false,
+            down: false,
+            pressure: 0.0,
+            pointer: PointerKind::Unknown,
+            button: MouseButton::Left,
+            age_ms: u64::MAX,
+        }
+    }
+}
+
+struct PenInner {
+    has_position: bool,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    last_time: Option<Instant>,
+    last_ms: u64,
+    down: bool,
+    pressure: f32,
+    pointer: PointerKind,
+    button: MouseButton,
+}
+
+/// Tracks the latest pointer sample from the tablet for UI status and for the
+/// stream scheduler's pen-focus prediction.
+pub struct PenTracker {
+    started: Instant,
+    inner: Mutex<PenInner>,
+}
+
+/// How long after the last pointer sample the pen is still considered active.
+pub const PEN_ACTIVE_MS: u64 = 900;
+
+impl PenTracker {
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            inner: Mutex::new(PenInner {
+                has_position: false,
+                x: 0.5,
+                y: 0.5,
+                vx: 0.0,
+                vy: 0.0,
+                last_time: None,
+                last_ms: 0,
+                down: false,
+                pressure: 0.0,
+                pointer: PointerKind::Unknown,
+                button: MouseButton::Left,
+            }),
+        }
+    }
+
+    fn now_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started).as_millis() as u64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &self,
+        action: PointerAction,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        pointer: PointerKind,
+        button: MouseButton,
+        now: Instant,
+    ) {
+        let x = if x.is_finite() {
+            x.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let y = if y.is_finite() {
+            y.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let mut p = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = p.last_time {
+            let dt = now.saturating_duration_since(last).as_secs_f32();
+            if dt >= 0.003 && dt <= 0.15 && p.has_position && !matches!(action, PointerAction::Down)
+            {
+                let sx = ((x - p.x) / dt).clamp(-6.0, 6.0);
+                let sy = ((y - p.y) / dt).clamp(-6.0, 6.0);
+                p.vx = p.vx * 0.45 + sx * 0.55;
+                p.vy = p.vy * 0.45 + sy * 0.55;
+            } else if dt > 0.15 {
+                p.vx = 0.0;
+                p.vy = 0.0;
+            }
+        }
+        match action {
+            PointerAction::Down => {
+                p.down = true;
+                p.vx = 0.0;
+                p.vy = 0.0;
+            }
+            PointerAction::Up | PointerAction::Cancel => {
+                p.down = false;
+                p.vx *= 0.35;
+                p.vy *= 0.35;
+            }
+            PointerAction::Hover => {
+                p.down = false;
+            }
+            PointerAction::Move => {}
+        }
+        p.x = x;
+        p.y = y;
+        p.has_position = true;
+        p.last_time = Some(now);
+        p.last_ms = self.now_ms(now);
+        p.pressure = if pressure.is_finite() {
+            pressure.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        p.pointer = pointer;
+        p.button = button;
+    }
+
+    pub fn snapshot(&self, now: Instant) -> PenSnapshot {
+        let p = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now_ms = self.now_ms(now);
+        let age_ms = now_ms.saturating_sub(p.last_ms);
+        PenSnapshot {
+            has_position: p.has_position,
+            x: p.x,
+            y: p.y,
+            vx: p.vx,
+            vy: p.vy,
+            active: p.has_position && age_ms <= PEN_ACTIVE_MS,
+            down: p.down,
+            pressure: p.pressure,
+            pointer: p.pointer,
+            button: p.button,
+            age_ms,
+        }
+    }
+}
+
+impl Default for PenTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActivePress {
+    client_id: u64,
+    button: MouseButton,
+}
+
+#[derive(Default)]
+struct InjectState {
+    active: Option<ActivePress>,
+    last_norm: Option<(i32, i32)>,
+}
+
+/// Owns the OS mouse button state and turns authenticated pointer messages
+/// into absolute mouse input on the selected display.
+pub struct InputHub {
+    enabled: AtomicBool,
+    state: Mutex<InjectState>,
+    sink: Arc<dyn MouseSink>,
+    pen: PenTracker,
+    last_error: Mutex<Option<String>>,
+}
+
+impl InputHub {
+    pub fn new(enabled: bool) -> Self {
+        Self::with_sink(enabled, backend::default_sink())
+    }
+
+    pub fn with_sink(enabled: bool, sink: Arc<dyn MouseSink>) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            state: Mutex::new(InjectState::default()),
+            sink,
+            pen: PenTracker::new(),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.release_all();
+        }
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_error(&self, result: Result<(), String>) {
+        if let Err(err) = result {
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+        }
+    }
+
+    pub fn pen_snapshot(&self) -> PenSnapshot {
+        self.pen.snapshot(Instant::now())
+    }
+
+    /// Seed a sample pen position for the offline preview/demo snapshot.
+    pub fn seed_demo_pen(&self) {
+        self.pen.update(
+            PointerAction::Move,
+            0.47,
+            0.54,
+            0.62,
+            PointerKind::Pen,
+            MouseButton::Left,
+            Instant::now(),
+        );
+    }
+
+    pub fn active_button(&self) -> Option<(u64, MouseButton)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .map(|a| (a.client_id, a.button))
+    }
+
+    /// Handle a pointer sample from a WebSocket client.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_pointer(
+        &self,
+        client_id: u64,
+        action: PointerAction,
+        x_norm: f32,
+        y_norm: f32,
+        button: MouseButton,
+        pointer: PointerKind,
+        pressure: f32,
+        monitor: &MonitorInfo,
+    ) {
+        let x_norm = if x_norm.is_finite() {
+            x_norm.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let y_norm = if y_norm.is_finite() {
+            y_norm.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.pen.update(
+            action,
+            x_norm,
+            y_norm,
+            pressure,
+            pointer,
+            button,
+            Instant::now(),
+        );
+        if !self.enabled() {
+            return;
+        }
+        let virtual_rect = self.sink.virtual_screen();
+        if virtual_rect.2 <= 1 || virtual_rect.3 <= 1 {
+            return;
+        }
+        let (px, py) = monitor.pixel_at(x_norm, y_norm);
+        let (nx, ny) = to_virtual_absolute(px, py, virtual_rect);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match action {
+            PointerAction::Down => {
+                if let Some(previous) = st.active.take() {
+                    if let Some((lx, ly)) = st.last_norm {
+                        self.record_error(self.sink.send(&[
+                            move_event(0, lx, ly),
+                            move_event(previous.button.up_flag(), lx, ly),
+                        ]));
+                    }
+                }
+                st.active = Some(ActivePress { client_id, button });
+                st.last_norm = Some((nx, ny));
+                self.record_error(self.sink.send(&[
+                    move_event(0, nx, ny),
+                    move_event(button.down_flag(), nx, ny),
+                ]));
+            }
+            PointerAction::Move => {
+                if st.active.as_ref().is_some_and(|a| a.client_id != client_id) {
+                    return;
+                }
+                st.last_norm = Some((nx, ny));
+                self.record_error(self.sink.send(&[move_event(0, nx, ny)]));
+            }
+            PointerAction::Hover => {
+                // Hover never disturbs an in-progress press from another pointer.
+                if st.active.is_some() {
+                    return;
+                }
+                st.last_norm = Some((nx, ny));
+                self.record_error(self.sink.send(&[move_event(0, nx, ny)]));
+            }
+            PointerAction::Up | PointerAction::Cancel => {
+                if st.active.as_ref().is_some_and(|a| a.client_id == client_id) {
+                    if let Some(active) = st.active.take() {
+                        st.last_norm = Some((nx, ny));
+                        self.record_error(self.sink.send(&[
+                            move_event(0, nx, ny),
+                            move_event(active.button.up_flag(), nx, ny),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Release any held mouse button. Safe to call repeatedly.
+    pub fn release_all(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = st.active.take() {
+            if let Some((nx, ny)) = st.last_norm {
+                self.record_error(self.sink.send(&[
+                    move_event(0, nx, ny),
+                    move_event(active.button.up_flag(), nx, ny),
+                ]));
+            }
+        }
+    }
+
+    /// Called when a client disconnects: releases the button only if that
+    /// client owns the active press.
+    pub fn client_disconnected(&self, client_id: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active.as_ref().is_some_and(|a| a.client_id == client_id) {
+            if let Some(active) = st.active.take() {
+                if let Some((nx, ny)) = st.last_norm {
+                    self.record_error(self.sink.send(&[
+                        move_event(0, nx, ny),
+                        move_event(active.button.up_flag(), nx, ny),
+                    ]));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingSink {
+        screen: (i32, i32, i32, i32),
+        batches: Mutex<Vec<Vec<MouseEvent>>>,
+    }
+
+    impl RecordingSink {
+        fn new(screen: (i32, i32, i32, i32)) -> Arc<Self> {
+            Arc::new(Self {
+                screen,
+                batches: Mutex::new(Vec::new()),
+            })
+        }
+        fn take(&self) -> Vec<Vec<MouseEvent>> {
+            std::mem::take(&mut *self.batches.lock().unwrap())
+        }
+    }
+
+    impl MouseSink for RecordingSink {
+        fn send(&self, events: &[MouseEvent]) -> Result<(), String> {
+            self.batches.lock().unwrap().push(events.to_vec());
+            Ok(())
+        }
+        fn virtual_screen(&self) -> (i32, i32, i32, i32) {
+            self.screen
+        }
+    }
+
+    fn monitor() -> MonitorInfo {
+        MonitorInfo {
+            index: 1,
+            device: "TEST".into(),
+            x: 1920,
+            y: 176,
+            width: 1440,
+            height: 900,
+            primary: false,
+        }
+    }
+
+    fn hub(sink: &Arc<RecordingSink>) -> InputHub {
+        InputHub::with_sink(true, sink.clone())
+    }
+
+    #[test]
+    fn absolute_coordinates_cover_the_virtual_desktop() {
+        let v = (0, 0, 3360, 1190);
+        assert_eq!(to_virtual_absolute(0, 0, v), (0, 0));
+        assert_eq!(to_virtual_absolute(3359, 1189, v), (65535, 65535));
+        let (x, y) = to_virtual_absolute(1920 + 720, 176 + 450, v);
+        assert_eq!((x, y), (51507, 34504));
+        // Negative virtual-screen origins (monitor left of primary) clamp correctly.
+        let v = (-1920, 0, 3840, 1080);
+        assert_eq!(to_virtual_absolute(-1920, 0, v), (0, 0));
+        assert_eq!(to_virtual_absolute(-1, 539, v), (32759, 32737));
+    }
+
+    #[test]
+    fn down_move_up_produces_absolute_mouse_sequence() {
+        let sink = RecordingSink::new((0, 0, 3360, 1190));
+        let hub = hub(&sink);
+        let m = monitor();
+        hub.handle_pointer(
+            7,
+            PointerAction::Down,
+            0.5,
+            0.5,
+            MouseButton::Left,
+            PointerKind::Pen,
+            0.7,
+            &m,
+        );
+        hub.handle_pointer(
+            7,
+            PointerAction::Move,
+            0.75,
+            0.5,
+            MouseButton::Left,
+            PointerKind::Pen,
+            0.7,
+            &m,
+        );
+        hub.handle_pointer(
+            7,
+            PointerAction::Up,
+            0.75,
+            0.5,
+            MouseButton::Left,
+            PointerKind::Pen,
+            0.0,
+            &m,
+        );
+        let batches = sink.take();
+        assert_eq!(batches.len(), 3);
+        // Down batch = move + left down at the mapped monitor location.
+        let expected = to_virtual_absolute(1920 + 720, 176 + 450, (0, 0, 3360, 1190));
+        assert_eq!(batches[0].len(), 2);
+        assert_eq!(
+            batches[0][0],
+            MouseEvent {
+                flags: FLAG_MOVE | FLAG_ABSOLUTE | FLAG_VIRTUALDESK,
+                dx: expected.0,
+                dy: expected.1
+            }
+        );
+        assert_eq!(batches[0][1].flags & FLAG_LEFTDOWN, FLAG_LEFTDOWN);
+        assert_eq!((batches[0][1].dx, batches[0][1].dy), expected);
+        // Move batch = single move.
+        assert_eq!(batches[1].len(), 1);
+        let (mpx, mpy) = m.pixel_at(0.75, 0.5);
+        assert_eq!((mpx, mpy), (2999, 626));
+        let moved = to_virtual_absolute(mpx, mpy, (0, 0, 3360, 1190));
+        assert_eq!((batches[1][0].dx, batches[1][0].dy), moved);
+        // Up batch = move + left up; no left button remains.
+        assert_eq!(batches[2].len(), 2);
+        assert_eq!(batches[2][1].flags & FLAG_LEFTUP, FLAG_LEFTUP);
+        assert_eq!(hub.active_button(), None);
+        let all: Vec<MouseEvent> = batches.iter().flatten().copied().collect();
+        assert_eq!(
+            all.iter().filter(|e| e.flags & FLAG_LEFTDOWN != 0).count(),
+            1
+        );
+        assert_eq!(all.iter().filter(|e| e.flags & FLAG_LEFTUP != 0).count(), 1);
+        // Pen tracker reflects the last sample (released but still recently active).
+        let pen = hub.pen_snapshot();
+        assert!(pen.has_position && pen.active && !pen.down);
+        assert_eq!(pen.pointer, PointerKind::Pen);
+        assert!((pen.x - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn disabling_or_disconnecting_releases_a_held_button() {
+        let sink = RecordingSink::new((0, 0, 3360, 1190));
+        let hub = hub(&sink);
+        let m = monitor();
+        hub.handle_pointer(
+            1,
+            PointerAction::Down,
+            0.2,
+            0.2,
+            MouseButton::Left,
+            PointerKind::Pen,
+            0.5,
+            &m,
+        );
+        sink.take();
+        hub.set_enabled(false);
+        let batches = sink.take();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].iter().any(|e| e.flags & FLAG_LEFTUP != 0));
+        assert_eq!(hub.active_button(), None);
+        // Input while disabled does not send mouse events.
+        hub.handle_pointer(
+            1,
+            PointerAction::Down,
+            0.3,
+            0.3,
+            MouseButton::Left,
+            PointerKind::Pen,
+            0.5,
+            &m,
+        );
+        assert!(sink.take().is_empty());
+
+        hub.set_enabled(true);
+        hub.handle_pointer(
+            2,
+            PointerAction::Down,
+            0.4,
+            0.4,
+            MouseButton::Right,
+            PointerKind::Pen,
+            0.5,
+            &m,
+        );
+        sink.take();
+        // Another client disconnecting must not release this client's press.
+        hub.client_disconnected(1);
+        assert!(sink.take().is_empty());
+        assert_eq!(hub.active_button(), Some((2, MouseButton::Right)));
+        hub.client_disconnected(2);
+        let batches = sink.take();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].iter().any(|e| e.flags & FLAG_RIGHTUP != 0));
+        assert_eq!(hub.active_button(), None);
+    }
+
+    #[test]
+    fn right_and_middle_buttons_and_hover_behaviour() {
+        let sink = RecordingSink::new((0, 0, 3360, 1190));
+        let hub = hub(&sink);
+        let m = monitor();
+        // Hover moves without pressing.
+        hub.handle_pointer(
+            1,
+            PointerAction::Hover,
+            0.1,
+            0.1,
+            MouseButton::Left,
+            PointerKind::Pen,
+            0.0,
+            &m,
+        );
+        let b = sink.take();
+        assert_eq!(b.len(), 1);
+        assert_eq!(
+            b[0][0].flags & (FLAG_LEFTDOWN | FLAG_RIGHTDOWN | FLAG_MIDDLEDOWN),
+            0
+        );
+        // Right press.
+        hub.handle_pointer(
+            1,
+            PointerAction::Down,
+            0.2,
+            0.2,
+            MouseButton::Right,
+            PointerKind::Pen,
+            0.5,
+            &m,
+        );
+        hub.handle_pointer(
+            1,
+            PointerAction::Up,
+            0.2,
+            0.2,
+            MouseButton::Left,
+            PointerKind::Pen,
+            0.0,
+            &m,
+        );
+        let b = sink.take();
+        assert_eq!(b.len(), 2);
+        assert!(b[0].iter().any(|e| e.flags & FLAG_RIGHTDOWN != 0));
+        // Up releases the button that was pressed, regardless of the reported button name.
+        assert!(b[1].iter().any(|e| e.flags & FLAG_RIGHTUP != 0));
+        assert!(b[1].iter().all(|e| e.flags & FLAG_LEFTUP == 0));
+        // Middle press while another pointer hover arrives: hover must not move the cursor mid-press.
+        hub.handle_pointer(
+            1,
+            PointerAction::Down,
+            0.5,
+            0.5,
+            MouseButton::Middle,
+            PointerKind::Pen,
+            0.5,
+            &m,
+        );
+        sink.take();
+        hub.handle_pointer(
+            2,
+            PointerAction::Hover,
+            0.9,
+            0.9,
+            MouseButton::Left,
+            PointerKind::Mouse,
+            0.0,
+            &m,
+        );
+        assert!(sink.take().is_empty());
+        // A different client's move cannot drag; its down releases the previous press first.
+        hub.handle_pointer(
+            2,
+            PointerAction::Move,
+            0.8,
+            0.8,
+            MouseButton::Left,
+            PointerKind::Pen,
+            0.5,
+            &m,
+        );
+        assert!(sink.take().is_empty());
+        hub.handle_pointer(
+            2,
+            PointerAction::Down,
+            0.8,
+            0.8,
+            MouseButton::Left,
+            PointerKind::Pen,
+            0.5,
+            &m,
+        );
+        let b = sink.take();
+        assert_eq!(b.len(), 2);
+        assert!(b[0].iter().any(|e| e.flags & FLAG_MIDDLEUP != 0));
+        assert!(b[1].iter().any(|e| e.flags & FLAG_LEFTDOWN != 0));
+    }
+
+    #[test]
+    fn pen_velocity_is_smoothed_and_predicted() {
+        let tracker = PenTracker::new();
+        let t0 = Instant::now();
+        tracker.update(
+            PointerAction::Down,
+            0.10,
+            0.50,
+            0.6,
+            PointerKind::Pen,
+            MouseButton::Left,
+            t0,
+        );
+        tracker.update(
+            PointerAction::Move,
+            0.20,
+            0.50,
+            0.6,
+            PointerKind::Pen,
+            MouseButton::Left,
+            t0 + std::time::Duration::from_millis(20),
+        );
+        let s = tracker.snapshot(t0 + std::time::Duration::from_millis(20));
+        assert!(s.down && s.active);
+        assert!(
+            s.vx > 1.0,
+            "vx should be positive normalized/sec, got {}",
+            s.vx
+        );
+        assert!((s.vy).abs() < 1e-6);
+        let later = tracker.snapshot(t0 + std::time::Duration::from_millis(PEN_ACTIVE_MS + 50));
+        assert!(!later.active);
+    }
+}

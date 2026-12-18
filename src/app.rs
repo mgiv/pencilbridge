@@ -1,0 +1,1208 @@
+//! Shared state between the Rune desktop UI, capture thread, stream encoder
+//! thread and the LAN web server.
+
+use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use tokio::sync::{broadcast, watch};
+
+use crate::capture::FrameHub;
+use crate::input::{InputHub, PenSnapshot};
+use crate::monitors::MonitorInfo;
+use crate::stream::{EncodedPacket, PreviewFrame};
+
+pub const APP_NAME: &str = "PencilBridge";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_PORT: u16 = 8770;
+/// Small ring: a slow client lags quickly and gets a fresh full keyframe, and
+/// old packets are released instead of being retained in memory.
+pub const STREAM_CHANNEL_CAPACITY: usize = 32;
+/// Hard ceiling for the stream, regardless of monitor or preset.
+pub const MAX_STREAM_WIDTH: u32 = 1920;
+pub const MAX_STREAM_HEIGHT: u32 = 1080;
+pub const DEMO_TOKEN: &str = "K7M2QX";
+/// Documentation address (RFC 5737 TEST-NET-1) used by the offline preview
+/// fixture so headless snapshots never embed the build machine's LAN IP.
+pub const DEMO_LAN_IP: &str = "192.0.2.10";
+/// No client connected for this long parks capture, encoding and preview work.
+pub const IDLE_SLEEP_AFTER_MS: u64 = 10_000;
+/// WebSocket heartbeat ping interval sent to connected clients.
+pub const WS_PING_INTERVAL_MS: u64 = 10_000;
+/// Sentinel in `zero_clients_since_ms` meaning at least one client is connected.
+pub const CLIENTS_ACTIVE: u64 = u64::MAX;
+
+/// Ask the OS to trim this process's working set. Called after idle sleep or
+/// hidden-parking releases the big buffers so freed pages go back to the OS
+/// immediately instead of sitting in the standby list as apparent RAM use.
+/// Windows uses `EmptyWorkingSet`; other platforms rely on their normal page
+/// reclaim (a no-op here).
+#[cfg(target_os = "windows")]
+pub fn trim_working_set() {
+    use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn trim_working_set() {}
+
+/// Stream presets. Lower-impact presets downscale more and spend fewer bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Quality {
+    Saver = 0,
+    Balanced = 1,
+    Crisp = 2,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 3] = [Quality::Saver, Quality::Balanced, Quality::Crisp];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Saver,
+            2 => Self::Crisp,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Saver => "Saver",
+            Self::Balanced => "Balanced",
+            Self::Crisp => "Crisp",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Self::Saver => "1024×576 · light",
+            Self::Balanced => "1440×810 · sharp",
+            Self::Crisp => "1080p · native",
+        }
+    }
+
+    /// Preset width cap; every preset is also clamped to 1920×1080.
+    pub fn max_width(self) -> u32 {
+        match self {
+            Self::Saver => 1024,
+            Self::Balanced => 1440,
+            Self::Crisp => MAX_STREAM_WIDTH,
+        }
+    }
+
+    /// Preset height cap; every preset is also clamped to 1920×1080.
+    pub fn max_height(self) -> u32 {
+        match self {
+            Self::Saver => 576,
+            Self::Balanced => 810,
+            Self::Crisp => MAX_STREAM_HEIGHT,
+        }
+    }
+
+    pub fn full_quality(self) -> u8 {
+        match self {
+            Self::Saver => 82,
+            Self::Balanced => 88,
+            Self::Crisp => 92,
+        }
+    }
+
+    pub fn near_quality(self) -> u8 {
+        match self {
+            Self::Saver => 92,
+            Self::Balanced => 93,
+            Self::Crisp => 96,
+        }
+    }
+
+    pub fn far_quality(self) -> u8 {
+        match self {
+            Self::Saver => 84,
+            Self::Balanced => 88,
+            Self::Crisp => 92,
+        }
+    }
+
+    /// Full frames use 4:4:4 chroma on sharp presets; Saver keeps 4:2:0.
+    pub fn full_chroma(self) -> bool {
+        !matches!(self, Self::Saver)
+    }
+
+    /// Cadence while the screen is changing and no pen is active (with a client).
+    pub fn idle_interval_ms(self) -> u64 {
+        match self {
+            Self::Saver => 50,
+            Self::Balanced => 33,
+            Self::Crisp => 33,
+        }
+    }
+
+    /// Cadence while the Apple Pencil is active.
+    pub fn active_interval_ms(self) -> u64 {
+        match self {
+            Self::Saver => 33,
+            Self::Balanced => 16,
+            Self::Crisp => 16,
+        }
+    }
+
+    pub fn bg_budget_per_sec(self) -> u64 {
+        match self {
+            Self::Saver => 2_000_000,
+            Self::Balanced => 6_000_000,
+            Self::Crisp => 12_000_000,
+        }
+    }
+
+    pub fn full_ratio(self) -> f32 {
+        match self {
+            Self::Saver => 0.30,
+            Self::Balanced => 0.32,
+            Self::Crisp => 0.38,
+        }
+    }
+}
+
+/// Fit a monitor rectangle inside the quality preset box and the hard
+/// 1920×1080 ceiling without upscaling, preserving aspect ratio and even sides.
+pub fn fit_dimensions(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let w = width.max(2) as f64;
+    let h = height.max(2) as f64;
+    let box_w = max_w.min(MAX_STREAM_WIDTH).max(2) as f64;
+    let box_h = max_h.min(MAX_STREAM_HEIGHT).max(2) as f64;
+    let scale = (box_w / w).min(box_h / h).min(1.0);
+    let mut sw = ((w * scale).round() as u32).max(2);
+    let mut sh = ((h * scale).round() as u32).max(2);
+    sw = (sw & !1).clamp(2, box_w as u32 & !1);
+    sh = (sh & !1).clamp(2, box_h as u32 & !1);
+    (sw, sh)
+}
+
+/// Pick a LAN IPv4 address by asking the routing table which local address
+/// would reach the default route. No packets are transmitted for UDP connect.
+pub fn detect_lan_ip() -> String {
+    if let Ok(extra) = std::env::var("PENCILBRIDGE_PUBLIC_HOST") {
+        let extra = extra.trim().to_owned();
+        if !extra.is_empty() {
+            return extra;
+        }
+    }
+    for target in ["192.0.2.1:9", "8.8.8.8:80", "10.255.255.255:9"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    let ip = addr.ip();
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        return ip.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_owned()
+}
+
+pub fn normalize_token(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// Six-character pairing code from an unambiguous alphabet.
+pub fn generate_token() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let mut bytes = [0u8; 6];
+    if getrandom::fill(&mut bytes).is_err() {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            ^ (std::process::id() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let mut x = seed;
+        for b in &mut bytes {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x & 0xFF) as u8;
+        }
+    }
+    bytes
+        .iter()
+        .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
+/// Can a browser-supplied pairing code open the stream?
+pub fn token_matches(expected: &str, supplied: &str) -> bool {
+    let a = normalize_token(expected);
+    let b = normalize_token(supplied);
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    // Constant-time comparison for equal-length codes.
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Snapshot of live metrics for the Rune UI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatsSnapshot {
+    pub live: bool,
+    pub monitor_idx: usize,
+    pub monitor_count: usize,
+    pub quality: Quality,
+    pub stream_width: u32,
+    pub stream_height: u32,
+    pub capture_fps: f32,
+    pub stream_fps: f32,
+    pub bandwidth_mbps: f32,
+    pub encode_ms: f32,
+    pub last_tick_tiles: u32,
+    pub last_tick_hot: u32,
+    pub last_tick_full: bool,
+    pub last_packet_ms: u64,
+    pub clients: u32,
+    pub capture_status: String,
+    pub capture_error: Option<String>,
+    pub stream_error: Option<String>,
+    pub input_enabled: bool,
+    pub pen: PenSnapshot,
+    pub preview_seq: u64,
+    pub now_ms: u64,
+    /// True while the capture/encode/preview pipeline is parked after an idle period.
+    pub sleeping: bool,
+}
+
+pub struct AppShared {
+    pub live: bool,
+    pub token: String,
+    pub port: u16,
+    pub lan_ip: String,
+    pub base_url: String,
+    pub invite_url: String,
+    pub monitors: Vec<MonitorInfo>,
+    pub started: Instant,
+
+    pub quality: AtomicU8,
+    pub monitor_idx: AtomicUsize,
+
+    pub frames: FrameHub,
+    pub stream_tx: broadcast::Sender<Arc<EncodedPacket>>,
+    pub preview: Mutex<Option<Arc<PreviewFrame>>>,
+    pub input: InputHub,
+
+    pub capture_fps_x10: AtomicU32,
+    pub stream_fps_x10: AtomicU32,
+    pub bandwidth_kbps: AtomicU64,
+    pub encode_ms_x100: AtomicU64,
+    pub last_tick_tiles: AtomicU32,
+    pub last_tick_hot: AtomicU32,
+    pub last_tick_full: AtomicBool,
+    pub last_packet_ms: AtomicU64,
+    pub clients: AtomicU32,
+    /// Connected WebSocket clients that advertised band-frame support (ws v=2).
+    pub band_clients: AtomicU32,
+    pub next_client_id: AtomicU64,
+    pub capture_status: Mutex<String>,
+    pub capture_error: Mutex<Option<String>>,
+    pub stream_error: Mutex<Option<String>>,
+
+    /// No client connected for `idle_sleep_after_ms` parks the heavy pipeline.
+    pub sleeping: AtomicBool,
+    /// Elapsed-ms timestamp when the client count last reached zero; 0 means
+    /// "zero since start" and `CLIENTS_ACTIVE` means a client is connected.
+    pub zero_clients_since_ms: AtomicU64,
+    pub idle_sleep_after_ms: AtomicU64,
+    /// How often connected WebSockets receive a protocol-level heartbeat ping.
+    pub ws_ping_interval_ms: AtomicU64,
+    /// Optional override for how long a silent WebSocket is kept (0 = derived
+    /// from the ping interval: 3 pings, at least 30 s).
+    pub ws_stale_after_ms: AtomicU64,
+    /// False while the desktop window is hidden, minimized or in the tray.
+    /// The encoder skips mirror previews and capture slows down.
+    pub ui_visible: AtomicBool,
+
+    pub shutdown: AtomicBool,
+    pub server_shutdown: watch::Sender<bool>,
+    pub runtime: Mutex<Option<tokio::runtime::Runtime>>,
+    pub threads: Mutex<Vec<JoinHandle<()>>>,
+
+    /// Serializes client count changes, "last client left, go to sleep" and
+    /// frame-buffer parking, so a connecting client can never be lost or have
+    /// its first wake-up frame cleared while the pipeline parks.
+    power_lock: Mutex<()>,
+    power_cv: Condvar,
+    /// Wakes the Rune event loop when the snapshot changes while sleeping.
+    ui_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+fn now_ms_from(started: Instant) -> u64 {
+    started.elapsed().as_millis() as u64
+}
+
+impl AppShared {
+    fn base(
+        live: bool,
+        monitors: Vec<MonitorInfo>,
+        token: String,
+        port: u16,
+        lan_ip: String,
+        quality: Quality,
+        monitor_idx: usize,
+        input_enabled: bool,
+    ) -> Self {
+        let (stream_tx, _) = broadcast::channel(STREAM_CHANNEL_CAPACITY);
+        let (server_shutdown, _) = watch::channel(false);
+        let base_url = format!("http://{lan_ip}:{port}");
+        let invite_url = format!("{base_url}/?k={token}");
+        let monitor_idx = if monitors.is_empty() {
+            0
+        } else {
+            monitor_idx.min(monitors.len() - 1)
+        };
+        Self {
+            live,
+            token,
+            port,
+            lan_ip,
+            base_url,
+            invite_url,
+            monitors,
+            started: Instant::now(),
+            quality: AtomicU8::new(quality as u8),
+            monitor_idx: AtomicUsize::new(monitor_idx),
+            frames: FrameHub::new(),
+            stream_tx,
+            preview: Mutex::new(None),
+            input: InputHub::new(input_enabled),
+            capture_fps_x10: AtomicU32::new(0),
+            stream_fps_x10: AtomicU32::new(0),
+            bandwidth_kbps: AtomicU64::new(0),
+            encode_ms_x100: AtomicU64::new(0),
+            last_tick_tiles: AtomicU32::new(0),
+            last_tick_hot: AtomicU32::new(0),
+            last_tick_full: AtomicBool::new(false),
+            last_packet_ms: AtomicU64::new(0),
+            clients: AtomicU32::new(0),
+            band_clients: AtomicU32::new(0),
+            next_client_id: AtomicU64::new(1),
+            capture_status: Mutex::new(if live {
+                "Starting capture…".into()
+            } else {
+                "Preview fixture".into()
+            }),
+            capture_error: Mutex::new(None),
+            stream_error: Mutex::new(None),
+            sleeping: AtomicBool::new(false),
+            zero_clients_since_ms: AtomicU64::new(0),
+            idle_sleep_after_ms: AtomicU64::new(IDLE_SLEEP_AFTER_MS),
+            ws_ping_interval_ms: AtomicU64::new(WS_PING_INTERVAL_MS),
+            ws_stale_after_ms: AtomicU64::new(0),
+            ui_visible: AtomicBool::new(true),
+            shutdown: AtomicBool::new(false),
+            server_shutdown,
+            runtime: Mutex::new(None),
+            threads: Mutex::new(Vec::new()),
+            power_lock: Mutex::new(()),
+            power_cv: Condvar::new(),
+            ui_waker: Mutex::new(None),
+        }
+    }
+
+    /// Offline instance used for headless Rune rendering and UI tests.
+    pub fn new_demo(monitors: Vec<MonitorInfo>) -> Arc<Self> {
+        let shared = Arc::new(Self::base(
+            false,
+            monitors,
+            DEMO_TOKEN.to_owned(),
+            DEFAULT_PORT,
+            DEMO_LAN_IP.to_owned(),
+            Quality::Balanced,
+            0,
+            true,
+        ));
+        let preview = demo_preview();
+        *shared.preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(preview));
+        shared.clients.store(1, Ordering::Relaxed);
+        shared.bandwidth_kbps.store(6800, Ordering::Relaxed);
+        shared.capture_fps_x10.store(285, Ordering::Relaxed);
+        shared.stream_fps_x10.store(300, Ordering::Relaxed);
+        shared.encode_ms_x100.store(620, Ordering::Relaxed);
+        shared.last_tick_tiles.store(3, Ordering::Relaxed);
+        shared.last_tick_hot.store(2, Ordering::Relaxed);
+        shared.last_tick_full.store(false, Ordering::Relaxed);
+        shared.last_packet_ms.store(40, Ordering::Relaxed);
+        shared.input.seed_demo_pen();
+        *shared
+            .capture_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = "Display 1 · 1920×1080 · preview".into();
+        shared
+    }
+
+    /// Live instance; call start_services with a bound listener.
+    pub fn new_live(
+        monitors: Vec<MonitorInfo>,
+        token: String,
+        port: u16,
+        lan_ip: String,
+        quality: Quality,
+        monitor_idx: usize,
+        input_enabled: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self::base(
+            true,
+            monitors,
+            token,
+            port,
+            lan_ip,
+            quality,
+            monitor_idx,
+            input_enabled,
+        ))
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        now_ms_from(self.started)
+    }
+
+    pub fn current_quality(&self) -> Quality {
+        Quality::from_u8(self.quality.load(Ordering::Relaxed))
+    }
+
+    pub fn current_monitor_idx(&self) -> usize {
+        self.monitor_idx
+            .load(Ordering::Relaxed)
+            .min(self.monitors.len().saturating_sub(1))
+    }
+
+    pub fn current_monitor(&self) -> Option<MonitorInfo> {
+        self.monitors.get(self.current_monitor_idx()).cloned()
+    }
+
+    pub fn set_monitor(&self, idx: usize) {
+        if idx >= self.monitors.len() || idx == self.current_monitor_idx() {
+            return;
+        }
+        self.monitor_idx.store(idx, Ordering::Relaxed);
+        self.input.release_all();
+        self.frames.request_keyframe();
+        if let Some(m) = self.monitors.get(idx) {
+            *self
+                .capture_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                format!("Switching to Display {}…", m.index + 1);
+        }
+        self.wake_ui();
+    }
+
+    pub fn set_quality(&self, quality: Quality) {
+        if quality == self.current_quality() {
+            return;
+        }
+        self.quality.store(quality as u8, Ordering::Relaxed);
+        self.frames.request_keyframe();
+        self.wake_ui();
+    }
+
+    pub fn set_input_enabled(&self, enabled: bool) {
+        self.input.set_enabled(enabled);
+        self.wake_ui();
+    }
+
+    pub fn is_ui_visible(&self) -> bool {
+        self.ui_visible.load(Ordering::Acquire)
+    }
+
+    /// Track whether the desktop window is visible so mirror previews can be
+    /// skipped while hidden. Becoming visible requests a fresh capture frame so
+    /// the preview catches up even when the screen is static.
+    pub fn set_ui_visible(&self, visible: bool) {
+        let mut became_visible = false;
+        {
+            let _guard = self.power_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let was = self.ui_visible.swap(visible, Ordering::AcqRel);
+            if visible && !was {
+                self.frames.request_keyframe();
+                became_visible = true;
+            }
+        }
+        if became_visible {
+            self.power_cv.notify_all();
+        }
+    }
+
+    /// True when someone needs captured frames: a connected tablet or a
+    /// visible desktop window. With neither, capture releases its surfaces and
+    /// parks until this becomes true (or the app shuts down).
+    pub fn is_capture_demanded(&self) -> bool {
+        self.clients.load(Ordering::Acquire) > 0
+            || self.ui_visible.load(Ordering::Acquire)
+            || self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Block the capture thread while there is no tablet and the window is
+    /// hidden; woken by client_connected, set_ui_visible(true) or shutdown.
+    pub fn wait_for_capture_demand(&self) {
+        let mut guard = self.power_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !(self.clients.load(Ordering::Acquire) > 0
+            || self.ui_visible.load(Ordering::Acquire)
+            || self.shutdown.load(Ordering::Acquire))
+        {
+            let (g, _) = self
+                .power_cv
+                .wait_timeout(guard, Duration::from_millis(1000))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+    }
+
+    // ---------- idle sleep / wake ----------
+
+    /// Install the callback that wakes the desktop UI event loop (Rune's
+    /// `AppHandle::wake`). Without one (tests, headless) this is a no-op.
+    pub fn set_ui_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        *self.ui_waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(waker));
+    }
+
+    /// Ask the Rune event loop to run `poll` now rather than at its next tick.
+    pub fn wake_ui(&self) {
+        let waker = self
+            .ui_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        self.live && self.sleeping.load(Ordering::Acquire)
+    }
+
+    /// Record a new WebSocket client. Wakes the capture and encoder threads if
+    /// they were parked, so the new client gets a fresh full frame right away.
+    pub fn client_connected(&self) {
+        {
+            let _guard = self.power_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = self.clients.load(Ordering::Acquire);
+            self.clients
+                .store(prev.saturating_add(1), Ordering::Release);
+            if prev == 0 {
+                self.zero_clients_since_ms
+                    .store(CLIENTS_ACTIVE, Ordering::Relaxed);
+            }
+            self.sleeping.store(false, Ordering::Release);
+        }
+        // Wake both the idle-sleep waiters and a capture thread that parked
+        // itself while the window was hidden with no tablet connected.
+        self.power_cv.notify_all();
+        self.frames.request_keyframe();
+        self.wake_ui();
+    }
+
+    /// Record a client leaving. When the last one goes, the idle countdown
+    /// starts; after `idle_sleep_after_ms` the pipeline parks itself.
+    pub fn client_disconnected(&self) {
+        let mut last_left = false;
+        {
+            let _guard = self.power_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = self.clients.load(Ordering::Acquire);
+            if prev == 0 {
+                return;
+            }
+            let now = prev - 1;
+            self.clients.store(now, Ordering::Release);
+            if now == 0 {
+                self.zero_clients_since_ms
+                    .store(self.now_ms().max(1), Ordering::Relaxed);
+                last_left = true;
+            }
+        }
+        if last_left {
+            self.wake_ui();
+        }
+    }
+
+    /// True once the services should be parked: live app, zero clients, no
+    /// stream subscribers, and the idle timeout has elapsed. Sets `sleeping`
+    /// (and zeroes the live stats) on the transition.
+    pub fn maybe_enter_sleep(&self) -> bool {
+        if !self.live {
+            return false;
+        }
+        if self.sleeping.load(Ordering::Acquire) {
+            return true;
+        }
+        let should = |this: &Self| {
+            if this.clients.load(Ordering::Acquire) > 0 || this.stream_tx.receiver_count() > 0 {
+                return false;
+            }
+            let since = this.zero_clients_since_ms.load(Ordering::Relaxed);
+            if since == CLIENTS_ACTIVE {
+                return false;
+            }
+            let timeout = this.idle_sleep_after_ms.load(Ordering::Relaxed);
+            this.now_ms().saturating_sub(since) >= timeout
+        };
+        if !should(self) {
+            return false;
+        }
+        let guard = self.power_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.sleeping.load(Ordering::Acquire) {
+            return true;
+        }
+        if !should(self) {
+            return false;
+        }
+        self.sleeping.store(true, Ordering::Release);
+        self.stream_fps_x10.store(0, Ordering::Relaxed);
+        self.bandwidth_kbps.store(0, Ordering::Relaxed);
+        self.encode_ms_x100.store(0, Ordering::Relaxed);
+        self.capture_fps_x10.store(0, Ordering::Relaxed);
+        self.last_packet_ms.store(0, Ordering::Relaxed);
+        self.last_tick_tiles.store(0, Ordering::Relaxed);
+        self.last_tick_hot.store(0, Ordering::Relaxed);
+        self.last_tick_full.store(false, Ordering::Relaxed);
+        drop(guard);
+        self.wake_ui();
+        true
+    }
+
+    /// Drop the buffered raw frame if the pipeline is still parked. Returns
+    /// true when it is still asleep (the caller should then block in
+    /// wait_while_sleeping). A client that connected first flips `sleeping`
+    /// under the same lock, so its fresh wake-up frame is never cleared.
+    pub fn park_buffer(&self) -> bool {
+        let _guard = self.power_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.live || !self.sleeping.load(Ordering::Acquire) {
+            return false;
+        }
+        self.frames.clear_latest();
+        true
+    }
+
+    /// Block the capture/encoder threads while the pipeline is parked. Wakes
+    /// when a client connects, or on shutdown. A 1 s safety timeout bounds any
+    /// missed notification.
+    pub fn wait_while_sleeping(&self) {
+        let mut guard = self.power_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.sleeping.load(Ordering::Acquire) && !self.shutdown.load(Ordering::Acquire) {
+            let (g, _) = self
+                .power_cv
+                .wait_timeout(guard, Duration::from_millis(1000))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+    }
+
+    pub fn stream_dimensions(&self) -> (u32, u32) {
+        match self.current_monitor() {
+            Some(m) => {
+                let q = self.current_quality();
+                fit_dimensions(m.width, m.height, q.max_width(), q.max_height())
+            }
+            None => (1280, 720),
+        }
+    }
+
+    pub fn set_capture_status(&self, status: impl Into<String>) {
+        *self
+            .capture_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = status.into();
+        *self.capture_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn set_capture_error(&self, error: impl Into<String>) {
+        *self.capture_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.into());
+    }
+
+    pub fn set_stream_error(&self, error: Option<String>) {
+        *self.stream_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+    }
+
+    pub fn snapshot(&self) -> StatsSnapshot {
+        if !self.live && self.input.pen_snapshot().age_ms > 500 {
+            // Keep the fixture's tablet status lively in the preview/demo UI.
+            self.input.seed_demo_pen();
+        }
+        let now = self.now_ms();
+        let sleeping = self.is_sleeping();
+        let last_packet = if sleeping {
+            0
+        } else {
+            self.last_packet_ms.load(Ordering::Relaxed)
+        };
+        let stream_recent = self.live && last_packet > 0 && now.saturating_sub(last_packet) <= 1500;
+        let stream_fps = if sleeping {
+            0.0
+        } else if stream_recent {
+            self.stream_fps_x10.load(Ordering::Relaxed) as f32 / 10.0
+        } else if self.live {
+            0.0
+        } else {
+            self.stream_fps_x10.load(Ordering::Relaxed) as f32 / 10.0
+        };
+        let bandwidth = if sleeping {
+            0.0
+        } else if stream_recent || !self.live {
+            self.bandwidth_kbps.load(Ordering::Relaxed) as f32 / 1000.0
+        } else {
+            0.0
+        };
+        let capture_fps = if sleeping {
+            0.0
+        } else {
+            self.capture_fps_x10.load(Ordering::Relaxed) as f32 / 10.0
+        };
+        let (sw, sh) = self.stream_dimensions();
+        let preview_seq = self
+            .preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| p.seq)
+            .unwrap_or(0);
+        StatsSnapshot {
+            live: self.live,
+            monitor_idx: self.current_monitor_idx(),
+            monitor_count: self.monitors.len(),
+            quality: self.current_quality(),
+            stream_width: sw,
+            stream_height: sh,
+            capture_fps,
+            stream_fps,
+            bandwidth_mbps: bandwidth,
+            encode_ms: if sleeping {
+                0.0
+            } else {
+                self.encode_ms_x100.load(Ordering::Relaxed) as f32 / 100.0
+            },
+            last_tick_tiles: self.last_tick_tiles.load(Ordering::Relaxed),
+            last_tick_hot: self.last_tick_hot.load(Ordering::Relaxed),
+            last_tick_full: self.last_tick_full.load(Ordering::Relaxed),
+            last_packet_ms: last_packet,
+            clients: self.clients.load(Ordering::Relaxed),
+            capture_status: self
+                .capture_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            capture_error: self
+                .capture_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            stream_error: self
+                .stream_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            input_enabled: self.input.enabled(),
+            pen: self.input.pen_snapshot(),
+            preview_seq,
+            now_ms: now,
+            sleeping,
+        }
+    }
+
+    /// Start the web server runtime, capture thread and encoder pipeline.
+    pub fn start_services(self: &Arc<Self>, listener: std::net::TcpListener) -> Result<(), String> {
+        if !self.live {
+            return Ok(());
+        }
+        if let Err(e) = listener.set_nonblocking(true) {
+            return Err(format!("listener nonblocking: {e}"));
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("pencilbridge-net")
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+        let shared = self.clone();
+        runtime.spawn(async move {
+            match crate::server::serve(listener, shared.clone()).await {
+                Ok(()) => {}
+                Err(e) => {
+                    shared.set_capture_error(format!("web server: {e}"));
+                    eprintln!("pencilbridge: web server stopped: {e}");
+                }
+            }
+        });
+        *self.runtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime);
+
+        let capture_shared = self.clone();
+        let capture = std::thread::Builder::new()
+            .name("pb-capture".into())
+            .spawn(move || crate::capture::run_capture(capture_shared))
+            .map_err(|e| format!("spawn capture: {e}"))?;
+        let pipeline_shared = self.clone();
+        let pipeline = std::thread::Builder::new()
+            .name("pb-stream".into())
+            .spawn(move || crate::stream::run_pipeline(pipeline_shared))
+            .map_err(|e| format!("spawn stream: {e}"))?;
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        threads.push(capture);
+        threads.push(pipeline);
+        Ok(())
+    }
+
+    /// Stop every worker, release mouse buttons and close the web server.
+    pub fn shutdown(&self) {
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.input.release_all();
+        let _ = self.server_shutdown.send(true);
+        self.frames.request_shutdown();
+        {
+            let _guard = self.power_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.power_cv.notify_all();
+        }
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in threads {
+            let _ = handle.join();
+        }
+        if let Some(runtime) = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl Drop for AppShared {
+    fn drop(&mut self) {
+        if !self.shutdown.swap(true, Ordering::AcqRel) {
+            self.input.release_all();
+            let _ = self.server_shutdown.send(true);
+            self.frames.request_shutdown();
+            self.power_cv.notify_all();
+        }
+    }
+}
+
+/// A small synthetic desktop used for headless Rune snapshots and tests.
+pub fn demo_preview() -> PreviewFrame {
+    const W: u32 = 640;
+    const H: u32 = 360;
+    let mut rgba = vec![0u8; (W * H * 4) as usize];
+    let put = |buf: &mut Vec<u8>, x: i32, y: i32, c: [u8; 3]| {
+        if x < 0 || y < 0 || x >= W as i32 || y >= H as i32 {
+            return;
+        }
+        let i = ((y as u32 * W + x as u32) * 4) as usize;
+        buf[i] = c[0];
+        buf[i + 1] = c[1];
+        buf[i + 2] = c[2];
+        buf[i + 3] = 255;
+    };
+    // Desktop backdrop gradient.
+    for y in 0..H {
+        for x in 0..W {
+            let t = y as f32 / H as f32;
+            let s = x as f32 / W as f32;
+            let c = [
+                (18.0 + 16.0 * s + 6.0 * t) as u8,
+                (22.0 + 20.0 * s + 8.0 * t) as u8,
+                (34.0 + 28.0 * (1.0 - s) + 12.0 * t) as u8,
+            ];
+            put(&mut rgba, x as i32, y as i32, c);
+        }
+    }
+    let rect = |buf: &mut Vec<u8>, x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 3]| {
+        for y in y0.max(0)..y1.min(H as i32) {
+            for x in x0.max(0)..x1.min(W as i32) {
+                put(buf, x, y, c);
+            }
+        }
+    };
+    let disc = |buf: &mut Vec<u8>, cx: f32, cy: f32, r: f32, c: [u8; 3]| {
+        let x0 = (cx - r).floor() as i32;
+        let x1 = (cx + r).ceil() as i32;
+        let y0 = (cy - r).floor() as i32;
+        let y1 = (cy + r).ceil() as i32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                if dx * dx + dy * dy <= r * r {
+                    put(buf, x, y, c);
+                }
+            }
+        }
+    };
+    // Fake app window: dark editor with a toolbar and a white canvas.
+    rect(&mut rgba, 40, 30, 600, 330, [24, 28, 38]);
+    rect(&mut rgba, 40, 30, 600, 58, [35, 41, 55]);
+    rect(&mut rgba, 52, 39, 92, 49, [92, 112, 140]);
+    rect(&mut rgba, 100, 39, 124, 49, [65, 80, 102]);
+    rect(&mut rgba, 132, 39, 172, 49, [65, 80, 102]);
+    rect(&mut rgba, 52, 70, 588, 318, [246, 244, 238]);
+    rect(&mut rgba, 72, 88, 202, 100, [42, 48, 62]);
+    rect(&mut rgba, 72, 108, 164, 116, [140, 148, 162]);
+    // Brush strokes on the canvas.
+    let accent = [86, 132, 255];
+    let coral = [255, 122, 89];
+    let gold = [244, 190, 78];
+    for step in 0..=240 {
+        let t = step as f32 / 240.0;
+        let x = 126.0 + t * 330.0;
+        let y = 224.0 - (t * std::f32::consts::TAU * 1.1).sin() * 50.0 - t * 28.0;
+        let r = 7.0 - t * 2.0;
+        for yy in (y - r - 2.0) as i32..=(y + r + 2.0) as i32 {
+            for xx in (x - r - 2.0) as i32..=(x + r + 2.0) as i32 {
+                let d = ((xx as f32 - x).powi(2) + (yy as f32 - y).powi(2)).sqrt();
+                if d <= r + 1.5 {
+                    let alpha = ((r + 1.5 - d) / 1.5).clamp(0.0, 1.0) * 0.95;
+                    let i = ((yy as u32 * W + xx as u32) * 4) as usize;
+                    if i + 3 < rgba.len() {
+                        rgba[i] = (rgba[i] as f32 * (1.0 - alpha) + accent[0] as f32 * alpha) as u8;
+                        rgba[i + 1] =
+                            (rgba[i + 1] as f32 * (1.0 - alpha) + accent[1] as f32 * alpha) as u8;
+                        rgba[i + 2] =
+                            (rgba[i + 2] as f32 * (1.0 - alpha) + accent[2] as f32 * alpha) as u8;
+                    }
+                }
+            }
+        }
+    }
+    for step in 0..=110 {
+        let t = step as f32 / 110.0;
+        let x = 180.0 + t * 260.0;
+        let y = 150.0 + (t * std::f32::consts::PI).sin() * 58.0 + t * 42.0;
+        disc(&mut rgba, x, y, 5.0 - t * 1.5, coral);
+    }
+    for step in 0..=70 {
+        let t = step as f32 / 70.0;
+        let x = 420.0 + t * 96.0;
+        let y = 112.0 + t * 34.0 + (t * 9.0).sin() * 12.0;
+        disc(&mut rgba, x, y, 3.4, gold);
+    }
+    // Tiny pen ring suggesting the live hotspot.
+    for a in 0..360 {
+        let ang = (a as f32).to_radians();
+        let x = 298.0 + ang.cos() * 17.0;
+        let y = 172.0 + ang.sin() * 17.0;
+        disc(&mut rgba, x, y, 2.0, [22, 28, 42]);
+    }
+    disc(&mut rgba, 298.0, 172.0, 3.2, [22, 28, 42]);
+    PreviewFrame {
+        seq: 1,
+        width: W,
+        height: H,
+        rgba,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dimension_fit_caps_at_1080p_preserves_aspect_and_even_sides() {
+        assert_eq!(fit_dimensions(1920, 1080, 1440, 810), (1440, 810));
+        assert_eq!(fit_dimensions(1920, 1080, 1024, 576), (1024, 576));
+        assert_eq!(fit_dimensions(1920, 1080, 1920, 1080), (1920, 1080));
+        assert_eq!(fit_dimensions(1440, 900, 1440, 810), (1296, 810));
+        assert_eq!(fit_dimensions(1366, 768, 1440, 810), (1366, 768));
+        assert_eq!(fit_dimensions(1440, 900, 1920, 1080), (1440, 900));
+        assert_eq!(fit_dimensions(1919, 1079, 1920, 1080), (1918, 1078));
+        // Never upscales, never exceeds 1080p, even with a larger box or monitor.
+        assert_eq!(fit_dimensions(1024, 600, 1920, 1080), (1024, 600));
+        assert_eq!(fit_dimensions(1920, 1200, 1920, 1080), (1728, 1080));
+        assert_eq!(fit_dimensions(2560, 1440, 3840, 2160), (1920, 1080));
+        assert_eq!(fit_dimensions(3840, 2160, 9999, 9999), (1920, 1080));
+        assert_eq!(fit_dimensions(3440, 1440, 9999, 9999), (1920, 804));
+        for (w, h) in [(1024, 576), (1440, 810), (1920, 1080)] {
+            let (sw, sh) = fit_dimensions(1920, 1080, w, h);
+            assert_eq!((sw, sh), (w, h));
+            assert!(sw <= MAX_STREAM_WIDTH && sh <= MAX_STREAM_HEIGHT);
+            assert_eq!(sw % 2, 0);
+            assert_eq!(sh % 2, 0);
+        }
+    }
+
+    #[test]
+    fn token_normalisation_and_comparison() {
+        assert_eq!(normalize_token(" k7m-2qx "), "K7M2QX");
+        assert!(token_matches("K7M2QX", "k7m 2qx"));
+        assert!(!token_matches("K7M2QX", "K7M2QY"));
+        assert!(!token_matches("K7M2QX", "K7M2Q"));
+        assert!(!token_matches("", ""));
+        let t = generate_token();
+        assert_eq!(t.len(), 6);
+        assert!(
+            t.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        );
+        assert!(t.chars().all(|c| !"ILO01".contains(c)));
+    }
+
+    #[test]
+    fn demo_preview_has_expected_size_and_is_nontrivial() {
+        let p = demo_preview();
+        assert_eq!(p.rgba.len(), (p.width * p.height * 4) as usize);
+        assert!(p.rgba.chunks_exact(4).all(|px| px[3] == 255));
+        // Not a flat image.
+        let first = &p.rgba[0..4];
+        assert!(p.rgba.chunks_exact(4).any(|px| px != first));
+    }
+
+    #[test]
+    fn idle_clients_put_services_to_sleep_and_a_client_wakes_them() {
+        let shared = AppShared::new_live(
+            vec![MonitorInfo {
+                index: 0,
+                device: "TEST".into(),
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+                primary: true,
+            }],
+            "TEST12".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Balanced,
+            0,
+            true,
+        );
+        shared.idle_sleep_after_ms.store(40, Ordering::Relaxed);
+        assert!(!shared.snapshot().sleeping);
+        assert!(
+            !shared.maybe_enter_sleep(),
+            "still inside the 10 s-style grace window"
+        );
+
+        shared.client_connected();
+        assert_eq!(shared.clients.load(Ordering::Acquire), 1);
+        assert_eq!(
+            shared.zero_clients_since_ms.load(Ordering::Relaxed),
+            CLIENTS_ACTIVE
+        );
+        std::thread::sleep(Duration::from_millis(70));
+        assert!(
+            !shared.maybe_enter_sleep(),
+            "a connected client keeps the pipeline awake"
+        );
+        assert!(!shared.snapshot().sleeping);
+
+        // Last client leaves: countdown starts, then the pipeline parks.
+        shared.client_disconnected();
+        assert_eq!(shared.clients.load(Ordering::Acquire), 0);
+        assert_ne!(
+            shared.zero_clients_since_ms.load(Ordering::Relaxed),
+            CLIENTS_ACTIVE
+        );
+        assert!(
+            !shared.maybe_enter_sleep(),
+            "just disconnected, still in the grace window"
+        );
+        std::thread::sleep(Duration::from_millis(70));
+        assert!(shared.maybe_enter_sleep());
+        let snap = shared.snapshot();
+        assert!(snap.sleeping);
+        assert_eq!(snap.clients, 0);
+        assert_eq!(snap.stream_fps, 0.0);
+        assert_eq!(snap.capture_fps, 0.0);
+
+        // A new client wakes the parked services immediately.
+        shared.client_connected();
+        assert!(!shared.is_sleeping());
+        assert!(!shared.snapshot().sleeping);
+        assert!(!shared.maybe_enter_sleep());
+        shared.client_disconnected();
+        shared.shutdown();
+    }
+
+    #[test]
+    fn clients_sleep_together_and_parking_never_clears_a_wake_frame() {
+        let shared = AppShared::new_live(
+            vec![MonitorInfo {
+                index: 0,
+                device: "TEST".into(),
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+                primary: true,
+            }],
+            "TEST12".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Balanced,
+            0,
+            true,
+        );
+        shared.idle_sleep_after_ms.store(0, Ordering::Relaxed);
+        shared.client_connected();
+        shared.client_connected();
+        assert_eq!(shared.clients.load(Ordering::Acquire), 2);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!shared.maybe_enter_sleep());
+        // One of two clients leaves: still connected, countdown must not start.
+        shared.client_disconnected();
+        assert_eq!(shared.clients.load(Ordering::Acquire), 1);
+        assert_eq!(
+            shared.zero_clients_since_ms.load(Ordering::Relaxed),
+            CLIENTS_ACTIVE
+        );
+        assert!(!shared.maybe_enter_sleep());
+        // Last client leaves: countdown starts, and with a 0 ms grace it parks now.
+        shared.client_disconnected();
+        assert_eq!(shared.clients.load(Ordering::Acquire), 0);
+        assert_ne!(
+            shared.zero_clients_since_ms.load(Ordering::Relaxed),
+            CLIENTS_ACTIVE
+        );
+        assert!(shared.maybe_enter_sleep());
+        assert!(shared.is_sleeping());
+
+        // While parked, parking drops the buffered raw frame.
+        shared.frames.publish(2, 1, vec![1; 8]);
+        assert!(shared.park_buffer());
+        assert!(shared.frames.latest().is_none());
+
+        // A client connects: a fresh frame published before the encoder gets to
+        // its parking step must survive, and park_buffer must report "awake".
+        shared.client_connected();
+        assert!(!shared.is_sleeping());
+        shared.frames.publish(2, 1, vec![2; 8]);
+        assert!(!shared.park_buffer());
+        assert!(shared.frames.latest().is_some());
+        shared.client_disconnected();
+        shared.shutdown();
+    }
+
+    #[test]
+    fn demo_shared_snapshot_is_ready_without_services() {
+        let shared = AppShared::new_demo(vec![]);
+        let snap = shared.snapshot();
+        assert!(!snap.live);
+        assert_eq!(snap.preview_seq, 1);
+        assert_eq!(snap.stream_width, 1280);
+        assert_eq!(shared.lan_ip, DEMO_LAN_IP);
+        assert!(shared.invite_url.contains(DEMO_TOKEN));
+        assert!(shared.invite_url.starts_with("http://192.0.2.10:8770/"));
+        shared.shutdown();
+    }
+}

@@ -1,0 +1,238 @@
+# PencilBridge
+
+Use an iPad + Apple Pencil (or any browser pointer) as a wireless drawing tablet for a **Windows or Linux** PC over your local network.
+
+The PC companion is a native Rust desktop app built with [Rune](https://github.com/anomalyco/rune). It serves a small PWA to the tablet, streams the selected display over WebSocket and turns Apple Pencil / mouse input into real mouse input on the PC. PencilBridge is open source under the [MIT license](LICENSE).
+
+![PencilBridge desktop app](docs/preview.png)
+
+## Platform support
+
+| | Windows 10/11 | Linux (X11 / XWayland) |
+| --- | --- | --- |
+| Screen capture | Pooled GDI DIB `BitBlt` + cursor composite | X11 `GetImage` root capture (BGRA conversion) |
+| Mouse injection | `SendInput` absolute pointer | XTest extension (`XTestFakeInput`) |
+| Displays | Win32 per-monitor DPI aware | RandR 1.5 monitor objects / X root fallback |
+| Cursor in stream | Yes | Not yet |
+| Desktop app | Rune + system tray + Start Menu script | Rune + D-Bus tray + `scripts/install-linux-desktop.sh` |
+| Tested in CI | Windows runner | Ubuntu runner under `xvfb-run` |
+
+**Linux notes:** the backend supports X11 sessions and XWayland; a pure Wayland session (no X server for the desktop) is **not supported yet** — log in with an X11 session for now. Native Wayland capture/input would need a separate PipeWire/portal + libei backend, see [docs/PLATFORMS.md](docs/PLATFORMS.md). **macOS is not supported yet**; other targets compile with placeholder backends but cannot capture or inject input. Building and testing the Linux backend from Windows via WSL2 is supported (see [Development and verification](#development-and-verification)).
+
+## Quick start
+
+### Windows
+
+Requirements: Windows 10/11, Rust 1.99.1 (pinned by `rust-toolchain.toml`), the Visual Studio C++ build tools, CMake and **NASM** on `PATH` (the TurboJPEG SIMD build needs it, e.g. `winget install NASM.NASM` or `choco install nasm`), and an iPad on the same Wi-Fi.
+
+```powershell
+cd pencilbridge
+cargo build --release --locked
+.\target\release\pencilbridge.exe
+```
+
+1. Allow PencilBridge through Windows Firewall for **Private** networks when prompted. If you dismissed that prompt earlier, run `gsudo powershell -NoProfile -ExecutionPolicy Bypass -File scripts\allow-firewall.ps1` once: Windows remembers a dismissed prompt as a **Block** rule, and block rules override allow rules. The script removes those block rules and adds one inbound TCP 8770 allow rule on Private networks for the release exe.
+2. Add PencilBridge to the Start Menu (current user) once: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-start-menu.ps1`. It creates **PencilBridge** in Start → All apps with the app icon and points at the release exe.
+3. The Rune window shows a QR code, the address `http://<pc-ip>:8770` and a six-character pairing code.
+4. On the iPad, scan the QR code with Camera (it opens the invite link), or open the address in Safari and type the pairing code.
+5. For a full-screen tablet, use **Share → Add to Home Screen** and launch PencilBridge from the Home Screen icon. The Home Screen, Safari tab and web app manifest use the same PencilBridge icon as the Windows app.
+
+### Linux (X11 / XWayland)
+
+Requirements: a Linux desktop running an **X11 session** (or XWayland), Rust 1.99.1, CMake, NASM and the X11/Wayland/EGL development packages. On Debian/Ubuntu:
+
+```bash
+sudo apt-get install -y build-essential cmake nasm pkg-config \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev \
+  libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev libegl1-mesa-dev
+cargo build --release --locked
+./target/release/pencilbridge
+```
+
+Optional: add an application-menu entry with `bash scripts/install-linux-desktop.sh` (after building). If a firewall is enabled, allow TCP 8770 on trusted LAN interfaces only (for example `sudo ufw allow from <your-lan-subnet> to any port 8770 proto tcp`). Then open the QR link or `http://<pc-ip>:8770` on the iPad/browser. The release binary prints the invite URL and pairing code when started from a terminal.
+
+Linux limitations at this stage: X11/XWayland only (native Wayland is not supported), the captured image does not composite the cursor yet, and capture allocates a fresh image per frame (higher CPU/memory than the Windows GDI pool). See [docs/PLATFORMS.md](docs/PLATFORMS.md) for backend details and what is needed to add a Wayland backend.
+
+### System tray and Start Menu
+
+- Release builds on Windows are a windowed app (no console window). Closing the window with **X** hides it to the system tray; the LAN server, capture pipeline and tablet stream keep running in the background. The in-app tip strip and the tray tooltip point this out. On Linux the tray uses the desktop's D-Bus status-notifier support; if no tray is available, closing the window quits normally.
+- The tray icon uses the PencilBridge artwork and offers **Open PencilBridge**, **Copy invite link**, **Mouse input** (checkable; stays in sync with the in-window switch) and **Quit PencilBridge**. Left-clicking the icon reopens and focuses the window. Windows 11 may put new tray icons under the hidden-icons chevron first; drag the icon onto the taskbar to keep it visible.
+- Launching PencilBridge again while it is in the tray (Start Menu, pinned shortcut, desktop entry or `pencilbridge`) signals the running instance through Rune's single-instance channel; its window comes back and the second process exits immediately.
+- **Quit PencilBridge** in the tray menu shuts the server down and releases any held mouse buttons. If the tray cannot be created, closing the window quits the app normally instead.
+- Icons are generated from `assets/icon-source.png` by `python scripts/make-icons.py` (Pillow + numpy): a multi-size `assets/icon.ico` (16–256 px) embedded in the Windows exe by `build.rs` / `pencilbridge.rc`, a 32 px tray icon, the web/PWA icons in `web/` (opaque 180 px apple-touch-icon, 192/512 rounded tiles, 512 maskable, favicon) and the 96 px desktop-UI logo.
+
+Put the Apple Pencil on the mirrored screen to draw. The right-hand toolbar switches the mouse button (Draw = left, Right, Middle), zooms/pans, fits the screen and opens settings. Two fingers pinch to zoom and pan while zoomed; when **Finger drawing** is off (default), fingers and palms never draw.
+
+The **Mouse input** switch in the PC app arms or pauses input injection. Turning it off, disconnecting the iPad or closing the app releases any held mouse button.
+
+## How it works
+
+```
+ iPad Safari / browser PWA              Windows or Linux PC (Rune app + background services)
+┌───────────────────────┐   HTTP + WS    ┌──────────────────────────────────────────────────────┐
+│ canvas band/tile/full │◀──────────────│ axum web server (embedded HTML/JS/CSS, :8770)         │
+│ compositor (JPEG)     │  binary stream │          ▲ broadcast ring (Bytes, zero-copy)          │
+│ pointer capture       │───────────────▶│ encoder: capture → PPTD tiles → parallel TurboJPEG     │
+│ pinch / pan / ring    │  JSON input    │          ▲ only changed frames                       │
+└───────────────────────┘                │ capture: GDI DIB pool (Win) / X11 GetImage (Linux)    │
+                                         │          │                                            │
+                                         │          ▼ SendInput (Win) / XTest (Linux) input       │
+                                         │ InputHub ← WebSocket pointer messages                 │
+                                         └──────────────────────────────────────────────────────┘
+```
+
+- **Capture** — a dedicated thread captures the selected display through the platform backend: on Windows it draws straight into pooled top-down 32-bit DIB sections with GDI (`BitBlt` + cursor composite, no `GetDIBits` copy); on Linux it reads the monitor rectangle from the X11 root window with `GetImage` and converts the server's TrueColor pixels to BGRA. Each frame is compared tile-by-tile against the previous frame and only changed frames are published. Pacing is adaptive: 16 ms (or 33 ms for Saver) while the Apple Pencil is active, 33–50 ms while a connected screen is changing, a relaxed 100 ms poll for a static screen with a client, 120 ms for a visible desktop mirror with no tablet.
+- **Stream encoder** — dirty tiles come from the capture thread's fixed-size `ChangeMap` (no second full-frame diff for native streams). TurboJPEG (libjpeg-turbo SIMD) encodes 4:4:4 JPEGs for the sharp presets and 4:2:0 for Saver; native-resolution streams encode directly from the captured surface with zero resize and zero frame copy, while downscaled presets keep two reusable Lanczos3 buffers. Tiles and four horizontal complete-frame bands are encoded in parallel on a small Rayon pool; packets are `bytes::Bytes` broadcast zero-copy to every WebSocket.
+- **Rune desktop app** — shows the live mirror, pairing QR/code, copy-invite button, stream quality (Saver 1024×576 / Balanced 1440×810 / Crisp 1080p native), monitor picker, encoder stats, tablet input status and the mouse-input arm switch, with the app icon in the title bar/taskbar (and tray). The mirror preview is a 512 px bilinear downscale published at 5 Hz only while the window is visible; a hidden window does no preview work. The app polls shared state at 8 Hz (also while hidden) and only rebuilds the view when drawn values change; once idle sleep starts, that poll slows to once every 10 s. With `keep_running` plus Rune's `Tray`, closing the window parks the app in the notification area, and `single_instance` brings the hidden window back on relaunch.
+
+### 1080p ceiling, memory and speed
+
+- **Hard 1080p cap** — every preset and display aspect is fitted inside 1920×1080, never upscaled and always even-sided: Saver 1024×576, Balanced 1440×810, Crisp native up to 1920×1080. A 4K or 1440p display streams at 1080p, and a 16:10 display at 1080p height becomes 1728×1080. Preset names (Saver / Balanced / Crisp) and `PENCILBRIDGE_QUALITY` values are unchanged.
+- **Bounded memory, no per-frame heap churn (Windows)** — capture uses a two-surface DIB pool (BitBlt output is read/encoded in place; surfaces return to the pool when the encoder drops the frame). Downscaled presets reuse two resized buffers, JPEG workers keep thread-local TurboJPEG compressors and output buffers, and the broadcast ring is small (32 packets) so stale packets are freed promptly. In the headless live benchmark on Windows with the window visible, a 1080p Crisp stream stayed around 23 MB private / 42 MB working set, Balanced around 38 MB / 56–63 MB and Saver around 31–33 MB / 50–51 MB; after a disconnect and idle sleep the process dropped to about 0.6 MB working set (~4–5 MB private). A hidden window with no tablet parks capture immediately and drops its surfaces and buffered frame. The Linux X11 backend shares the reusable encoder buffers but allocates a fresh `GetImage` reply per captured frame.
+- **Faster, sharper encoding** — on the Windows test PC (Ryzen 5 5600) the old pure-Rust encoder at 1440×810 q60 4:2:0 took ~9.7 ms and reached 34.7 dB PSNR; TurboJPEG at q88 4:4:4 takes ~3.8 ms with 41.6 dB PSNR. At 1080p, q92 4:4:4 encodes in ~6.7 ms single-threaded (vs ~17.5 ms at old q60 4:2:0) with 43.0 dB vs 34.7 dB PSNR (~7× lower MSE), and splitting complete frames into four parallel bands cuts full-frame pipeline latency on the synthetic benchmark from ~9.5 ms to ~3.6 ms. Complete frames are capped at 30 fps while tile updates keep the 60 fps pen cadence, so 1080p motion stays within Wi-Fi bandwidth. Run the benchmarks below to reproduce.
+
+### Idle sleep and heartbeat
+
+When no client has been connected for **10 seconds** (also counted from app launch), PencilBridge parks everything expensive and idles until a client returns:
+
+- The capture thread drops its screen DC/DIB pool (Windows) or X11 capture session (Linux) and buffered frame and blocks; the encoder thread frees the raw-frame reference, reusable resize/JPEG buffers, streaming resizer, Rayon tile pool, tile grid, scheduler, preview buffer and resizer scratch, zeroes the throughput counters and blocks. On Windows both then ask Windows to trim the process working set so freed pages leave the working set immediately. No screen captures, resizes, JPEG encodes or preview renders happen while parked.
+- Separately from the 10 s sleep timer, hiding the window (tray/minimize) with no tablet connected parks capture right away and releases its surfaces, and the desktop mirror preview is skipped while hidden. While a tablet stays connected, showing the window again requests a fresh captured frame so the preview resumes immediately.
+- The desktop app switches its status and mirror header to **Sleeping** (`"sleeping":true` in `/health`) and only wakes its Rune event loop once every 10 s as a cheap state check instead of 8 times per second. Tray/menu actions and controls still work normally.
+- The HTTP/WebSocket listener stays up so the tablet can reconnect; that listener is the wake trigger. Opening or reconnecting the PWA registers the client, wakes both threads immediately, recreates the capture surface and sends a fresh full frame. Connected WebSockets receive a protocol-level **Ping every 10 s**; a client that stays silent for three ping periods (at least 30 s) is closed and its client slot released, so a vanished tablet cannot keep the PC awake forever.
+- The previous mirror preview image and the tray/window shell remain in memory (~1 MB plus the UI); everything heavier is released. A brief connection resets the 10 s countdown.
+
+### Pen-prioritised tile streaming (PPTD)
+
+Complete frames are capped at 30 fps; tile updates follow the pen cadence. When the network cannot keep up (slow Wi-Fi, large screen, heavy motion, or an encoder under load), PencilBridge falls back to a **foveated tile scheduler** so the pixels under and ahead of the Apple Pencil are always the freshest:
+
+1. Frames are split into 128 px tiles. A tile is dirty only if its pixels differ from what was last sent to clients.
+2. The pen's position and smoothed velocity are extrapolated 60 ms ahead. Dirty tiles whose centre lies within 1.6 tile widths of that position→prediction segment are **hot**: they are encoded first, with higher JPEG quality (92–96 on Balanced/Crisp, 88–92 on Saver) and 4:4:4 chroma so ink and text stay crisp.
+3. Remaining dirty tiles are sent in order of distance to the pen minus an **age bonus** (`160 px/tick`), while a per-preset byte budget lasts. Ageing guarantees far tiles eventually arrive. Background tiles use quality 84–92 (4:4:4 on Balanced/Crisp, 4:2:0 on Saver).
+4. If too much of the screen is dirty at once (video, scrolling), the encoder collapses the update into one complete frame — a single TurboJPEG image or, for band-capable clients, four horizontal JPEG bands encoded in parallel — and paces complete frames to 30 fps. The next tick still prioritises fresh pen-local tiles over whatever changed elsewhere.
+5. The tablet client also draws a zero-latency local ring at the true Pencil tip, independent of the stream. If a client falls behind the broadcast channel, the server drains its stale backlog, waits for the next complete-frame boundary and sends a fresh forced keyframe; if its WebSocket send queue backs up, redundant hover/move samples are dropped by the client while down/up events always go through.
+
+Presets: Saver (1024×576, 4:2:0 complete frames, ~2 MB/s background budget, 20 fps complete frames / 30 fps tiles), Balanced (1440×810, 4:4:4, ~6 MB/s, 30 fps complete frames / 60 fps tiles while the pen moves), Crisp (native up to 1920×1080, 4:4:4, ~12 MB/s, 30 fps complete frames / 60 fps tiles). Complete-frame quality is 82 / 88 / 92. The PC app's **Live mirror** reports encoder fps, bandwidth, encode time, last tick (tiles/hot count or full frame) and tablet input.
+
+### Wire format
+
+- Server → client WebSocket binary packets: **Full** (type 1, 16-byte header), **Tile** (type 2, 19-byte header) and **Band** (type 3, 24-byte header, four horizontal JPEG bands sharing a frame sequence). All integers are little-endian.
+- Capability negotiation: the updated PWA connects with `/ws?k=<code>&v=2` and advertises band support. The server only emits band frames while every connected client advertised `v>=2`; otherwise (cached older PWA, or a script omitting `v`) it falls back to single-JPEG Full frames, which the v2 client also understands. A client that lags the broadcast ring is drained and resumed at the next complete-frame boundary.
+- Client → server JSON text: pointer messages (`down`/`move`/`up`/`hover`/`cancel`, normalized `x`/`y`, optional button/pressure/pointer/seq) and `{"type":"ping","t":…}` every 2 s. Server JSON: `hello` (protocol/version/geometry) and `pong` (echoed `t`, input-armed state, server clock). The server also sends a WebSocket protocol Ping every 10 s and closes connections silent for three intervals (at least 30 s).
+
+The complete byte layouts, message fields, band compositing rules, lag recovery and keepalive behavior are documented in **[docs/PROTOCOL.md](docs/PROTOCOL.md)**.
+
+### Security and limits
+
+- Pairing code: six characters from an unambiguous alphabet, required by the WebSocket upgrade; static files and `/health` are unauthenticated. The code is stored in the tablet browser's `localStorage`; scanning the QR link saves it automatically. **LAN only:** there is no TLS or rate limiting, so do not expose port 8770 to the internet; use it on a trusted home/office network. See [SECURITY.md](SECURITY.md).
+- Input is real mouse input: mouse buttons and absolute pointer movement (Apple Pencil tip = left click by default, stylus eraser button = right click). Pressure and pointer type are sent and shown in the UI, but the Windows and X11 mouse-injection paths have no pressure channel, so pressure-sensitive brushes see mouse input. Pressure/tilt via platform pen APIs is not implemented yet.
+- Hover cursor requires an Apple Pencil hover-capable iPad (M2/M4 iPad Pro or newer); it can be turned off in Setup. On other tablets/iPads the pointer moves on touch/drag.
+- Apple Pencil single-tap interaction works like a click. Drawing apps that capture the pointer receive drags/curves; the browser client sends coalesced pointer samples when Safari provides them.
+- Closing the desktop window hides it to the tray; use **Quit PencilBridge** in the tray menu to stop the server and exit. Crashing/killing the tablet client, pausing **Mouse input**, or quitting releases held buttons on disconnect.
+
+## Configuration
+
+Optional environment variables (same on Windows and Linux):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PENCILBRIDGE_PORT` | `8770` | LAN listen port. `0` binds an ephemeral port (prints the actual URL). |
+| `PENCILBRIDGE_TOKEN` | random 6 chars | Fixed pairing code (alphanumeric, uppercased, max 12 characters). |
+| `PENCILBRIDGE_QUALITY` | `balanced` | `saver`, `balanced` or `crisp`. |
+| `PENCILBRIDGE_MONITOR` | `0` | Zero-based display index (primary is 0). |
+| `PENCILBRIDGE_INPUT` | `1` | Set `0` to start with mouse injection paused. |
+| `PENCILBRIDGE_PUBLIC_HOST` | detected LAN IP | Host shown in the pairing URL/QR. |
+
+## Development and verification
+
+```bash
+cargo test --locked             # protocol, scheduler, input state machine, capture hub, pipeline, server, headless Rune UI
+cargo run                       # debug window; headless flags below render PNGs/trees
+cargo run -- --snap target/ui.png --tree target/ui-tree.json
+cargo run -- --snap target/ui-crisp.png --scene crisp
+cargo run -- --snap target/ui-paused.png --scene paused
+cargo run -- --snap target/ui-monitor2.png --scene monitor2
+node --check web/app.js
+```
+
+Headless Rune runs use an offline fixture and do not open the network server or capture the screen.
+
+Linux X11 integration tests (capture and XTest input) are opt-in so they never touch a real desktop pointer:
+
+```bash
+# Standard Linux desktop: isolated virtual X server
+xvfb-run -a env PENCILBRIDGE_X11_TESTS=1 cargo test --locked
+
+# WSL2/WSLg: /tmp/.X11-unix is read-only, so run Xvfb over loopback TCP
+Xvfb :99 -screen 0 1280x720x24 -listen tcp -ac &
+DISPLAY=127.0.0.1:99 PENCILBRIDGE_X11_TESTS=1 cargo test --locked
+```
+
+Headless benchmarks (no Rune window, no pointer input, no cursor movement):
+
+```bash
+cargo run --release --example bench_pipeline        # synthetic full-frame band vs single JPEG + tile latency
+cargo run --release --example bench_live -- crisp 3 # real capture + WebSocket on an ephemeral port (also balanced / saver)
+```
+
+Live smoke test (server must be running; read-only, sends no pointer input). Release builds are windowed apps, so start them with `Start-Process` (or from the Start Menu) on Windows and quit from the tray menu afterwards; on Linux start `./target/release/pencilbridge &` and quit from the tray or terminate the process:
+
+```powershell
+$env:PENCILBRIDGE_TOKEN = 'TEST12'
+Start-Process .\target\release\pencilbridge.exe
+node scripts\smoke.mjs http://127.0.0.1:8770 TEST12
+```
+
+### Layout
+
+```
+src/main.rs        Rune desktop app: view, polling, QR, tray, single-instance, startup
+src/app.rs         shared atomics/hubs, presets, QR demo fixture, lifecycle, working-set trim
+src/capture.rs     capture thread, ChangeMap diff, FrameHub, backend dispatch
+src/capture_windows.rs   pooled GDI DIB capture (BitBlt + cursor)
+src/capture_linux.rs     X11 GetImage capture + BGRA conversion
+src/capture_unsupported.rs  placeholder for other targets
+src/monitors.rs    MonitorInfo + coordinate mapping, backend dispatch
+src/monitors_{windows,linux,unsupported}.rs  Win32 / RandR 1.5 enumeration
+src/input.rs       portable mouse flags, InputHub state machine, PenTracker
+src/input_{windows,linux,unsupported}.rs  SendInput / XTest / placeholder sinks
+src/scheduler.rs   pen-predicted foveated tile scheduler (PPTD) + tests
+src/stream.rs      TurboJPEG scratch/pool, parallel tile & band encoding, resize, preview, pipeline
+src/server.rs      axum HTTP + WebSocket server, embedded client assets, band capability
+src/protocol.rs    binary Full/Tile/Band packets + JSON message formats
+src/dialog.rs      native startup-error message box (Windows)
+examples/bench_pipeline.rs  headless synthetic complete-frame/tile benchmark
+examples/bench_live.rs      headless real-capture WebSocket throughput/memory benchmark
+build.rs           Windows icon/version resource embedding (no-op on other targets)
+pencilbridge.rc    Windows exe icon resource (id 1) + version info
+assets/            icon-source.png (1024 px artwork), icon.ico, icon-256.png, tray-32.rgba
+web/               iPad/browser client: index.html, app.js, style.css, manifest, icons, favicon
+docs/              preview.png, icon.png, PROTOCOL.md, PLATFORMS.md
+scripts/make-icons.py         regenerates every icon from assets/icon-source.png
+scripts/install-start-menu.ps1  Windows Start Menu shortcut
+scripts/allow-firewall.ps1    Windows firewall repair (removes stale Block rules, adds TCP 8770 allow)
+scripts/install-linux-desktop.sh  Linux .desktop entry + icon installer
+scripts/smoke.mjs  live HTTP/WS smoke test
+.github/           CI workflow (Windows + Linux/Xvfb), issue and PR templates
+```
+
+Rune is pre-release and pinned to `c92399f51528be7fd49a7d9937865f9037f44337` with the patch block from its README. Run the desktop app from a **release** build for smooth streaming; debug builds are only intended for tests/headless snapshots. (Generic resize/JPEG paths are monomorphized into the app crate, so an unoptimized dev build is much slower at full-resolution resizing.) See [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/PLATFORMS.md](docs/PLATFORMS.md) for architecture, backend and contribution details.
+
+## Troubleshooting
+
+- **Tablet cannot open the page (Windows)** — allow `pencilbridge.exe` through Windows Defender Firewall on Private networks, confirm both devices are on the same subnet and that the Wi-Fi access point does not isolate clients. `http://127.0.0.1:8770/health` works only from the PC itself.
+- **Tablet cannot open the page (Linux)** — check the distribution firewall (for example `sudo ufw status`) and allow TCP 8770 from your LAN only; confirm both devices are on the same subnet and that the access point does not isolate clients.
+- **Linux capture error / cannot connect to X11 display** — the Linux backend needs an X11 session or XWayland with `DISPLAY` set. A Wayland-only session is not supported yet; choose an “X11 session” at the login screen or use XWayland. In WSL2, ensure the test uses an X server over TCP as shown above.
+- **“That code was not accepted”** — the PC restarted with a new random code; enter the code shown in the app (or set `PENCILBRIDGE_TOKEN`).
+- **Laggy stream** — choose Balanced or Saver, lower tablet zoom to Fit, or improve Wi-Fi signal; the title bar shows live bandwidth. Crisp complete frames are 1080p 4:4:4 JPEGs; Balanced uses less bandwidth and Saver is lightest. With the PC wired to the router and tablet on 5 GHz, static desktop updates are usually one or two tiles (a few KB each).
+- **Capture error (Windows)** — protected DRM surfaces cannot be captured by GDI; choose another display or close the protected window.
+- **Port already in use** — set `PENCILBRIDGE_PORT` to a free port. Fatal startup errors in the Windows release build also show a native message box; on Linux they are printed to stderr.
+- **Closed the window but the server is still up** — that is the tray mode: click the PencilBridge tray icon (under the hidden-icons chevron on Windows 11 if not promoted) to reopen, or choose **Quit PencilBridge** from its menu to stop.
+- **The app says “Sleeping”** — normal after 10 s with no tablet connected: capture, encoding and preview work are paused to save CPU, GPU and memory. Open PencilBridge on the tablet (or reconnect it) and the stream wakes automatically with a fresh full frame; no need to restart the PC app.
+
+## Contributing
+
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) (architecture, invariants and how to add a platform backend) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Please report security issues privately as described in [SECURITY.md](SECURITY.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+[MIT](LICENSE) © PencilBridge contributors. Third-party dependencies and bundled assets retain their own licenses.

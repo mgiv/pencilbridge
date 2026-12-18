@@ -1,0 +1,76 @@
+[package]
+name = "pencilbridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+publish = false
+license = "MIT"
+description = "Wireless drawing tablet over LAN: stream a PC desktop to an iPad or browser and inject pen/mouse input. Windows and Linux (X11)."
+readme = "README.md"
+keywords = ["tablet", "ipad", "remote-desktop", "streaming", "drawing"]
+categories = ["gui", "graphics"]
+
+[lib]
+name = "pencilbridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pencilbridge"
+path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3.0"
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "c92399f51528be7fd49a7d9937865f9037f44337" }
+
+axum = { version = "0.8.9", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+turbojpeg = "1.6.0"
+bytes = "1"
+rayon = "1"
+fast_image_resize = "6.2.0"
+qrcode = { version = "0.15.0", default-features = false }
+getrandom = "0.3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.14", features = ["randr", "xtest"] }
+
+# Rune requires consumers to repeat its workspace patches at the same revision.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "c92399f51528be7fd49a7d9937865f9037f44337" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "c92399f51528be7fd49a7d9937865f9037f44337" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "c92399f51528be7fd49a7d9937865f9037f44337" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "c92399f51528be7fd49a7d9937865f9037f44337" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "c92399f51528be7fd49a7d9937865f9037f44337" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "c92399f51528be7fd49a7d9937865f9037f44337" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "c92399f51528be7fd49a7d9937865f9037f44337" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "c92399f51528be7fd49a7d9937865f9037f44337" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+
+[profile.release]
+codegen-units = 16
+incremental = true

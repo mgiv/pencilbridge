@@ -1,0 +1,10 @@
+/target/
+
+# Local OS/editor noise
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.env
+.idea/
+.vscode/

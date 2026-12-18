@@ -1,0 +1,830 @@
+//! Screen capture common code: changed-tile maps, the latest-frame hub and
+//! the adaptive capture thread. Platform capture backends live in
+//! `capture_windows.rs` (pooled GDI DIB BitBlt) and `capture_linux.rs` (X11
+//! GetImage); each exposes a `CaptureSession` that returns a `CapturedBuffer`
+//! with BGRA pixels.
+//!
+//! Each captured frame is compared tile-by-tile against the previous frame;
+//! changed tiles travel with the frame so the encoder can skip a second
+//! full-frame diff. Frames are published through FrameHub.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::app::AppShared;
+use crate::scheduler::TILE_SIZE;
+
+#[cfg(target_os = "windows")]
+#[path = "capture_windows.rs"]
+mod backend;
+#[cfg(target_os = "linux")]
+#[path = "capture_linux.rs"]
+mod backend;
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[path = "capture_unsupported.rs"]
+mod backend;
+
+use backend::CaptureSession;
+
+/// Maximum number of capture tiles tracked in a fixed ChangeMap (1024 tiles of
+/// 128 px cover up to 4096×4096; larger grids fall back to "all dirty").
+pub const MAX_CHANGE_WORDS: usize = 16;
+pub const MAX_CHANGE_TILES: usize = MAX_CHANGE_WORDS * 64;
+
+/// Which 128 px tiles differ between two consecutive frames. Fixed size so
+/// it travels inside RawFrame without allocating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChangeMap {
+    pub tile_size: u32,
+    pub cols: u16,
+    pub rows: u16,
+    /// Grid was too large to track; treat every tile as dirty.
+    pub overflow: bool,
+    words: [u64; MAX_CHANGE_WORDS],
+}
+
+impl ChangeMap {
+    fn grid(width: u32, height: u32, tile_size: u32) -> (u16, u16, bool) {
+        let ts = tile_size.max(1);
+        let cols = width.div_ceil(ts);
+        let rows = height.div_ceil(ts);
+        let overflow = cols as usize * rows as usize > MAX_CHANGE_TILES
+            || cols > u16::MAX as u32
+            || rows > u16::MAX as u32;
+        (
+            cols.min(u16::MAX as u32) as u16,
+            rows.min(u16::MAX as u32) as u16,
+            overflow,
+        )
+    }
+
+    pub fn all(width: u32, height: u32, tile_size: u32) -> Self {
+        let (cols, rows, overflow) = Self::grid(width, height, tile_size);
+        let mut map = Self {
+            tile_size,
+            cols,
+            rows,
+            overflow,
+            words: [0; MAX_CHANGE_WORDS],
+        };
+        if !overflow {
+            let count = cols as usize * rows as usize;
+            for idx in 0..count {
+                map.words[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        map
+    }
+
+    pub fn empty(width: u32, height: u32, tile_size: u32) -> Self {
+        let (cols, rows, overflow) = Self::grid(width, height, tile_size);
+        Self {
+            tile_size,
+            cols,
+            rows,
+            overflow,
+            words: [0; MAX_CHANGE_WORDS],
+        }
+    }
+
+    /// Compare two tightly packed BGRA frames tile by tile.
+    pub fn from_diff(prev: &[u8], next: &[u8], width: u32, height: u32, tile_size: u32) -> Self {
+        let (cols, rows, overflow) = Self::grid(width, height, tile_size);
+        let mut map = Self {
+            tile_size,
+            cols,
+            rows,
+            overflow,
+            words: [0; MAX_CHANGE_WORDS],
+        };
+        if overflow {
+            return map;
+        }
+        let ts = tile_size.max(1);
+        let stride = width as usize * 4;
+        for row in 0..rows as u32 {
+            let ty = row * ts;
+            let th = (height.saturating_sub(ty)).min(ts);
+            for col in 0..cols as u32 {
+                let tx = col * ts;
+                let tw = (width.saturating_sub(tx)).min(ts);
+                let row_bytes = tw as usize * 4;
+                let x_off = tx as usize * 4;
+                let mut different = false;
+                for y in ty..ty + th {
+                    let off = y as usize * stride + x_off;
+                    let a = &prev[off..off + row_bytes];
+                    let b = &next[off..off + row_bytes];
+                    if a != b {
+                        different = true;
+                        break;
+                    }
+                }
+                if different {
+                    let idx = (row * cols as u32 + col) as usize;
+                    map.words[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+        }
+        map
+    }
+
+    /// True when the map describes the same tile grid as the stream frame.
+    pub fn matches_dimensions(&self, width: u32, height: u32, tile_size: u32) -> bool {
+        if self.overflow || self.tile_size != tile_size {
+            return false;
+        }
+        let (cols, rows, overflow) = Self::grid(width, height, tile_size);
+        !overflow && self.cols == cols && self.rows == rows
+    }
+
+    pub fn any(&self) -> bool {
+        self.overflow || self.words.iter().any(|&w| w != 0)
+    }
+
+    pub fn count(&self) -> usize {
+        if self.overflow {
+            self.cols as usize * self.rows as usize
+        } else {
+            self.words.iter().map(|w| w.count_ones() as usize).sum()
+        }
+    }
+
+    pub fn contains(&self, idx: usize) -> bool {
+        if self.overflow {
+            return idx < self.cols as usize * self.rows as usize;
+        }
+        if idx >= MAX_CHANGE_TILES {
+            return false;
+        }
+        self.words[idx >> 6] & (1u64 << (idx & 63)) != 0
+    }
+
+    pub fn set(&mut self, idx: usize) {
+        if self.overflow {
+            return;
+        }
+        if idx < MAX_CHANGE_TILES && (idx as u32) < self.cols as u32 * self.rows as u32 {
+            self.words[idx >> 6] |= 1u64 << (idx & 63);
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    pub fn clear(&mut self, idx: usize) {
+        if idx < MAX_CHANGE_TILES {
+            self.words[idx >> 6] &= !(1u64 << (idx & 63));
+        }
+    }
+
+    /// Union another map with the same tile grid into this one.
+    pub fn or(&mut self, other: &Self) {
+        if other.overflow {
+            self.overflow = true;
+            return;
+        }
+        for (a, b) in self.words.iter_mut().zip(other.words.iter()) {
+            *a |= *b;
+        }
+    }
+
+    pub fn indices_into(&self, out: &mut Vec<usize>) {
+        out.clear();
+        if self.overflow {
+            let count = self.cols as usize * self.rows as usize;
+            out.extend(0..count);
+            return;
+        }
+        for (word_idx, &word) in self.words.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                out.push(word_idx * 64 + bit);
+                w &= w - 1;
+            }
+        }
+    }
+}
+
+/// A captured display frame, tightly packed BGRA (4 bytes per pixel).
+pub struct RawFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub captured_at: Instant,
+    /// Tiles that changed relative to the previously captured frame (plus any
+    /// skipped frames carried by FrameHub). None for unknown provenance.
+    pub changes: Option<ChangeMap>,
+    storage: FrameStorage,
+}
+
+enum FrameStorage {
+    Owned(Arc<Vec<u8>>),
+    Captured(Arc<backend::CapturedBuffer>),
+}
+
+impl RawFrame {
+    pub fn pixels(&self) -> &[u8] {
+        match &self.storage {
+            FrameStorage::Owned(v) => v.as_slice(),
+            FrameStorage::Captured(surface) => surface.bytes(),
+        }
+    }
+}
+
+/// What woke the pipeline.
+pub enum StreamWork {
+    Frame {
+        frame: Arc<RawFrame>,
+        keyframe: bool,
+    },
+    Keyframe,
+    Timeout,
+    Shutdown,
+}
+
+struct FrameHubState {
+    latest: Option<Arc<RawFrame>>,
+    next_seq: u64,
+    keyframe_requested: bool,
+    /// A keyframe request wants a fresh capture even if the screen is static.
+    force_capture: bool,
+    /// Sequence number last handed to the pipeline; frames newer than this
+    /// were never seen and their change maps are carried into the next frame.
+    taken_seq: u64,
+    /// Previous owned frame used only by tests/benchmarks calling publish(Vec).
+    owned_prev: Option<(u32, u32, Arc<Vec<u8>>)>,
+    shutdown: bool,
+}
+
+/// Latest-frame mailbox between capture and encoder, with coalesced keyframe
+/// and shutdown signalling.
+pub struct FrameHub {
+    state: Mutex<FrameHubState>,
+    cv: Condvar,
+}
+
+impl FrameHub {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(FrameHubState {
+                latest: None,
+                next_seq: 1,
+                keyframe_requested: false,
+                force_capture: false,
+                taken_seq: 0,
+                owned_prev: None,
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Publish an owned BGRA frame (tests, benchmarks, synthetic fixtures).
+    /// Change tiles are computed against the previously published owned frame.
+    pub fn publish(&self, width: u32, height: u32, bgra: Vec<u8>) -> Arc<RawFrame> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = Arc::new(bgra);
+        let changes = match &st.owned_prev {
+            Some((pw, ph, prev)) if *pw == width && *ph == height && prev.len() == bytes.len() => {
+                ChangeMap::from_diff(prev, &bytes, width, height, TILE_SIZE)
+            }
+            _ => ChangeMap::all(width, height, TILE_SIZE),
+        };
+        st.owned_prev = Some((width, height, bytes.clone()));
+        let mut changes = changes;
+        self.publish_frame(
+            st,
+            width,
+            height,
+            FrameStorage::Owned(bytes),
+            Some(&mut changes),
+        )
+    }
+
+    /// Publish a pooled capture surface together with its changed-tile map.
+    fn publish_captured(
+        &self,
+        width: u32,
+        height: u32,
+        surface: Arc<backend::CapturedBuffer>,
+        mut changes: ChangeMap,
+    ) -> Arc<RawFrame> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.publish_frame(
+            st,
+            width,
+            height,
+            FrameStorage::Captured(surface),
+            Some(&mut changes),
+        )
+    }
+
+    fn publish_frame(
+        &self,
+        mut st: std::sync::MutexGuard<'_, FrameHubState>,
+        width: u32,
+        height: u32,
+        storage: FrameStorage,
+        changes: Option<&mut ChangeMap>,
+    ) -> Arc<RawFrame> {
+        // If an unconsumed frame is being replaced, its changed tiles were
+        // never seen by the pipeline: merge them into the new frame's map.
+        let changes = changes.map(|ch| {
+            let same_grid = ch.matches_dimensions(width, height, TILE_SIZE);
+            let mut overflow_all = false;
+            if let Some(old) = st.latest.as_ref() {
+                if old.seq > st.taken_seq {
+                    if let Some(old_ch) = old.changes.as_ref() {
+                        if same_grid && old_ch.matches_dimensions(width, height, TILE_SIZE) {
+                            ch.or(old_ch);
+                        } else {
+                            overflow_all = true;
+                        }
+                    }
+                }
+            }
+            if overflow_all {
+                ChangeMap::all(width, height, TILE_SIZE)
+            } else {
+                *ch
+            }
+        });
+        let seq = st.next_seq.max(1);
+        st.next_seq = seq.wrapping_add(1).max(1);
+        let frame = Arc::new(RawFrame {
+            seq,
+            width,
+            height,
+            changes,
+            captured_at: Instant::now(),
+            storage,
+        });
+        st.latest = Some(frame.clone());
+        drop(st);
+        self.cv.notify_all();
+        frame
+    }
+
+    pub fn latest(&self) -> Option<Arc<RawFrame>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest
+            .clone()
+    }
+
+    /// Drop the buffered raw frame so idle sleep holds no full-screen buffer.
+    pub fn clear_latest(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).latest = None;
+    }
+
+    /// Ask the encoder to emit a self-contained full frame even if nothing
+    /// changed, and ask capture to produce a fresh frame right away.
+    pub fn request_keyframe(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.keyframe_requested = true;
+        st.force_capture = true;
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    /// True while a keyframe request needs a fresh (possibly unchanged) capture.
+    pub fn force_pending(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .force_capture
+    }
+
+    /// Capture consumes the forced-capture request on the next tick.
+    fn take_force_capture(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut st.force_capture, false)
+    }
+
+    pub fn request_shutdown(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.shutdown = true;
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown
+    }
+
+    /// Block until a frame newer than last_seen is available, a keyframe is
+    /// requested, shutdown begins, or timeout elapses.
+    pub fn wait_for_work(&self, last_seen: u64, timeout: Duration) -> StreamWork {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.shutdown {
+                return StreamWork::Shutdown;
+            }
+            let new_frame = st.latest.as_ref().filter(|f| f.seq > last_seen).cloned();
+            let keyframe = st.keyframe_requested;
+            if new_frame.is_some() || keyframe {
+                st.keyframe_requested = false;
+                return match new_frame {
+                    Some(frame) => {
+                        st.taken_seq = frame.seq;
+                        StreamWork::Frame { frame, keyframe }
+                    }
+                    None => StreamWork::Keyframe,
+                };
+            }
+            let (guard, result) = self
+                .cv
+                .wait_timeout(st, timeout)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if result.timed_out() {
+                let still_nothing = !st.shutdown
+                    && !st.keyframe_requested
+                    && st.latest.as_ref().is_none_or(|f| f.seq <= last_seen);
+                if still_nothing {
+                    return StreamWork::Timeout;
+                }
+            }
+        }
+    }
+}
+
+impl Default for FrameHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How soon the next capture should run.
+///
+/// - While the Apple Pencil is active: fast (drawing responsiveness).
+/// - While a stream client is connected and the screen is changing: the preset cadence.
+/// - Static screen with a client: a relaxed 100 ms poll.
+/// - No client: 120 ms (250 ms while the desktop window is hidden in the tray),
+///   plus an immediate capture whenever a keyframe/wake is requested.
+fn desired_interval(shared: &AppShared, pen_active: bool, recent_change: bool) -> Duration {
+    let q = shared.current_quality();
+    if pen_active {
+        return Duration::from_millis(q.active_interval_ms());
+    }
+    if shared.clients.load(Ordering::Relaxed) == 0 {
+        return if shared.is_ui_visible() {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(250)
+        };
+    }
+    if recent_change {
+        Duration::from_millis(q.idle_interval_ms())
+    } else {
+        Duration::from_millis(100)
+    }
+}
+
+const RECENT_CHANGE_WINDOW: Duration = Duration::from_millis(900);
+
+/// Capture thread entry point. Recreates GDI resources and its small surface
+/// pool when the chosen monitor changes, publishes only frames whose pixels
+/// changed (or forced keyframes), and stops when AppShared::shutdown is requested.
+pub fn run_capture(shared: Arc<AppShared>) {
+    let mut current_idx: Option<usize> = None;
+    let mut session: Option<CaptureSession> = None;
+    let mut last_published: Option<Arc<RawFrame>> = None;
+    let mut last_change = Instant::now() - Duration::from_secs(5);
+    let mut frames_in_window: u64 = 0;
+    let mut window_start = Instant::now();
+    let mut last_capture_at = Instant::now() - Duration::from_secs(1);
+    let mut next_frame_at = Instant::now();
+
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if shared.is_sleeping() {
+            // Idle sleep: release the screen DC, DIB pool and last raw frame, then
+            // block until a client connects again or the app shuts down.
+            session = None;
+            current_idx = None;
+            last_published = None;
+            shared.capture_fps_x10.store(0, Ordering::Relaxed);
+            if shared.park_buffer() {
+                crate::app::trim_working_set();
+                shared.wait_while_sleeping();
+            }
+            let resume = Instant::now();
+            last_change = resume - Duration::from_secs(5);
+            last_capture_at = resume - Duration::from_secs(1);
+            next_frame_at = resume;
+            frames_in_window = 0;
+            window_start = resume;
+            continue;
+        }
+        if !shared.is_capture_demanded() {
+            // Hidden window and no tablet: nobody consumes frames. Release the
+            // screen DC, DIB pool and buffered frame, then park until a client
+            // connects or the desktop window becomes visible again.
+            session = None;
+            current_idx = None;
+            last_published = None;
+            shared.frames.clear_latest();
+            shared.capture_fps_x10.store(0, Ordering::Relaxed);
+            crate::app::trim_working_set();
+            shared.wait_for_capture_demand();
+            let resume = Instant::now();
+            last_change = resume - Duration::from_secs(5);
+            last_capture_at = resume - Duration::from_secs(1);
+            next_frame_at = resume;
+            frames_in_window = 0;
+            window_start = resume;
+            continue;
+        }
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(window_start);
+        if elapsed >= Duration::from_millis(1000) {
+            let fps_x10 =
+                (frames_in_window as u128 * 10_000 / elapsed.as_millis().max(1) as u128) as u32;
+            shared.capture_fps_x10.store(fps_x10, Ordering::Relaxed);
+            frames_in_window = 0;
+            window_start = now;
+        }
+
+        let wanted = shared.current_monitor_idx();
+        if current_idx != Some(wanted) {
+            current_idx = Some(wanted);
+            session = None;
+            last_published = None;
+            last_change = now - Duration::from_secs(5);
+            let Some(monitor) = shared.monitors.get(wanted).cloned() else {
+                shared.set_capture_error("No display is available to capture");
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            };
+            match CaptureSession::new(&monitor) {
+                Ok(sess) => {
+                    session = Some(sess);
+                    shared.set_capture_status(format!("{} · capturing", monitor.label()));
+                    last_capture_at = Instant::now() - Duration::from_secs(1);
+                    next_frame_at = Instant::now();
+                }
+                Err(err) => {
+                    shared.set_capture_error(format!("Capture init failed: {err}"));
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+            }
+        }
+
+        // Conditions can become more urgent while we sleep (pen touch, a new
+        // client, or a forced keyframe frame); pull the next capture earlier.
+        if session.is_some() {
+            let pen_active = shared.input.pen_snapshot().active;
+            let recent = now.saturating_duration_since(last_change) < RECENT_CHANGE_WINDOW;
+            let desired = desired_interval(&shared, pen_active, recent);
+            let candidate = last_capture_at + desired;
+            if candidate < next_frame_at {
+                next_frame_at = candidate;
+            }
+            if shared.frames.force_pending() && next_frame_at > now {
+                next_frame_at = now;
+            }
+        }
+
+        let now = Instant::now();
+        if now < next_frame_at {
+            let sleep_for = (next_frame_at - now).min(Duration::from_millis(8));
+            std::thread::sleep(sleep_for);
+            continue;
+        }
+
+        let Some(monitor) = shared.monitors.get(wanted).cloned() else {
+            continue;
+        };
+        let Some(sess) = session.as_ref() else {
+            continue;
+        };
+        let tick_start = Instant::now();
+        last_capture_at = tick_start;
+        let surface = match sess.capture() {
+            Ok(Some(surface)) => surface,
+            Ok(None) => {
+                // All pooled surfaces are in flight (pipeline is behind): drop
+                // this tick without consuming a pending forced-capture request.
+                next_frame_at = Instant::now() + Duration::from_millis(3);
+                continue;
+            }
+            Err(err) => {
+                shared.set_capture_error(format!("Capture failed: {err}"));
+                next_frame_at = Instant::now() + Duration::from_millis(250);
+                continue;
+            }
+        };
+        // Consume the forced-capture flag only after a frame was captured, so a
+        // skipped or failed tick can never lose a wake-up/keyframe request.
+        let forced = shared.frames.take_force_capture();
+        frames_in_window += 1;
+        let changes = match last_published
+            .as_ref()
+            .filter(|f| f.width == monitor.width && f.height == monitor.height)
+        {
+            Some(prev) => ChangeMap::from_diff(
+                prev.pixels(),
+                surface.bytes(),
+                monitor.width,
+                monitor.height,
+                TILE_SIZE,
+            ),
+            None => ChangeMap::all(monitor.width, monitor.height, TILE_SIZE),
+        };
+        let changed = changes.any();
+        if changed || forced {
+            last_change = Instant::now();
+            let frame =
+                shared
+                    .frames
+                    .publish_captured(monitor.width, monitor.height, surface, changes);
+            last_published = Some(frame);
+            let had_error = shared
+                .capture_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            if had_error {
+                shared.set_capture_status(format!("{} · capturing", monitor.label()));
+            }
+        }
+        // If unchanged and not forced, dropping the surface returns it to the pool.
+        let spent = tick_start.elapsed();
+        let pen_active = shared.input.pen_snapshot().active;
+        let recent = last_change.elapsed() < RECENT_CHANGE_WINDOW;
+        let interval = desired_interval(&shared, pen_active, recent);
+        next_frame_at = tick_start + interval.max(spent);
+    }
+    shared.capture_fps_x10.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn change_map_marks_changed_tiles_and_supports_union_and_clear() {
+        let (w, h) = (300u32, 140u32); // 3 cols x 2 rows => 6 tiles
+        let a = vec![0u8; (w * h * 4) as usize];
+        let mut b = a.clone();
+        assert!(!ChangeMap::from_diff(&a, &b, w, h, TILE_SIZE).any());
+        let idx = ((130 * w + 280) * 4) as usize; // tile (col 2, row 1) => index 5
+        b[idx] = 255;
+        let map = ChangeMap::from_diff(&a, &b, w, h, TILE_SIZE);
+        assert!(map.any());
+        assert_eq!(map.count(), 1);
+        assert!(map.contains(5));
+        assert!(!map.contains(0));
+        assert!(map.matches_dimensions(w, h, TILE_SIZE));
+        assert!(!map.matches_dimensions(512, 256, TILE_SIZE));
+        let mut indices = Vec::new();
+        map.indices_into(&mut indices);
+        assert_eq!(indices, vec![5]);
+
+        let mut union = ChangeMap::empty(w, h, TILE_SIZE);
+        union.set(0);
+        union.or(&map);
+        indices.clear();
+        union.indices_into(&mut indices);
+        assert_eq!(indices, vec![0, 5]);
+        union.clear(0);
+        union.clear(5);
+        assert!(!union.any());
+
+        let all = ChangeMap::all(w, h, TILE_SIZE);
+        assert_eq!(all.count(), 6);
+    }
+
+    #[test]
+    fn hub_coalesces_frames_and_reports_newest() {
+        let hub = FrameHub::new();
+        let f1 = hub.publish(2, 1, vec![1; 8]);
+        let f2 = hub.publish(2, 1, vec![2; 8]);
+        assert_eq!(f1.seq, 1);
+        assert_eq!(f2.seq, 2);
+        match hub.wait_for_work(0, Duration::from_millis(10)) {
+            StreamWork::Frame { frame, keyframe } => {
+                assert_eq!(frame.seq, 2);
+                assert_eq!(frame.pixels(), &vec![2; 8]);
+                assert!(!keyframe);
+            }
+            _ => panic!("expected frame"),
+        }
+        match hub.wait_for_work(2, Duration::from_millis(5)) {
+            StreamWork::Timeout => {}
+            _ => panic!("expected timeout"),
+        }
+    }
+
+    #[test]
+    fn hub_carries_unconsumed_change_tiles_into_the_next_frame() {
+        let (w, h) = (256u32, 128u32); // 2x1 tiles of 128 px
+        let base = vec![0u8; (w * h * 4) as usize];
+        let hub = FrameHub::new();
+        hub.publish(w, h, base.clone());
+        assert!(matches!(
+            hub.wait_for_work(0, Duration::from_millis(5)),
+            StreamWork::Frame { .. }
+        ));
+
+        // Frame B changes tile 0; it is never consumed before frame C arrives.
+        let mut b = base.clone();
+        for i in 0..128 * 4 {
+            b[i] = 10;
+        }
+        hub.publish(w, h, b.clone());
+        // Frame C changes tile 1 relative to B. The pipeline last saw the base
+        // frame, so C must report both tile 0 (carried) and tile 1.
+        let mut c = b.clone();
+        let tile1 = 128 * 4;
+        for i in tile1..tile1 + 128 * 4 {
+            c[i] = 20;
+        }
+        let fc = hub.publish(w, h, c);
+        match hub.wait_for_work(1, Duration::from_millis(5)) {
+            StreamWork::Frame { frame, .. } => {
+                assert_eq!(frame.seq, fc.seq);
+                let ch = frame.changes.expect("changes");
+                assert!(ch.contains(0), "unconsumed tile 0 change must be carried");
+                assert!(ch.contains(1), "new tile 1 change must be present");
+            }
+            _ => panic!("expected frame"),
+        }
+    }
+
+    #[test]
+    fn hub_delivers_keyframe_without_new_frame_and_shutdown() {
+        let hub = FrameHub::new();
+        hub.publish(2, 1, vec![7; 8]);
+        assert!(matches!(
+            hub.wait_for_work(0, Duration::from_millis(5)),
+            StreamWork::Frame { .. }
+        ));
+        hub.request_keyframe();
+        assert!(hub.force_pending(), "keyframe requests a fresh capture");
+        assert!(matches!(
+            hub.wait_for_work(1, Duration::from_millis(5)),
+            StreamWork::Keyframe
+        ));
+        // The request was consumed, but the forced capture remains until capture takes it.
+        assert!(matches!(
+            hub.wait_for_work(1, Duration::from_millis(5)),
+            StreamWork::Timeout
+        ));
+        assert!(hub.take_force_capture());
+        assert!(!hub.take_force_capture());
+        // A request arriving together with a new frame is reported as a keyframe frame.
+        hub.request_keyframe();
+        let _ = hub.take_force_capture();
+        hub.publish(2, 1, vec![8; 8]);
+        match hub.wait_for_work(1, Duration::from_millis(5)) {
+            StreamWork::Frame { frame, keyframe } => {
+                assert_eq!(frame.seq, 2);
+                assert!(keyframe);
+            }
+            _ => panic!("expected keyframe frame"),
+        }
+        hub.publish(2, 1, vec![9; 8]);
+        hub.request_shutdown();
+        assert!(matches!(
+            hub.wait_for_work(0, Duration::from_millis(5)),
+            StreamWork::Shutdown
+        ));
+    }
+
+    #[test]
+    fn hub_clear_latest_frees_the_buffer_without_disturbing_sequence_numbers() {
+        let hub = FrameHub::new();
+        let first = hub.publish(2, 1, vec![1; 8]);
+        assert!(hub.latest().is_some());
+        hub.clear_latest();
+        assert!(hub.latest().is_none());
+        assert!(matches!(
+            hub.wait_for_work(first.seq, Duration::from_millis(5)),
+            StreamWork::Timeout
+        ));
+        let next = hub.publish(2, 1, vec![2; 8]);
+        assert_eq!(next.seq, first.seq + 1);
+    }
+
+    #[test]
+    fn hub_starts_publishing_at_seq_one_or_recovers_from_zero() {
+        let hub = FrameHub::new();
+        {
+            let mut st = hub.state.lock().unwrap();
+            st.next_seq = 0;
+        }
+        let f = hub.publish(1, 1, vec![0; 4]);
+        assert_eq!(f.seq, 1);
+    }
+}

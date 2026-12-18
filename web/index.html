@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="PencilBridge">
+  <meta name="theme-color" content="#06080d">
+  <meta name="format-detection" content="telephone=no">
+  <title>PencilBridge</title>
+  <link rel="manifest" href="/manifest.webmanifest?v=2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png?v=2">
+  <link rel="icon" href="/favicon.ico?v=2" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png?v=2">
+  <link rel="stylesheet" href="/style.css?v=3">
+  <script src="/app.js?v=3" defer></script>
+</head>
+<body>
+  <div id="app" class="app">
+    <main id="stage" class="stage" aria-label="Remote computer screen">
+      <div id="viewport" class="viewport" aria-hidden="true"></div>
+      <canvas id="screen" class="screen" width="1280" height="800" aria-label="Live computer screen"></canvas>
+      <div id="emptyHint" class="empty-hint" hidden>
+        <span class="empty-dot"></span>
+        <span id="emptyHintText">Waiting for the screen stream…</span>
+      </div>
+      <div id="ring" class="pen-ring" aria-hidden="true"></div>
+
+      <header class="topbar">
+        <div class="brand">
+          <img class="brand-mark" src="/icon-180.png?v=2" alt="" width="28" height="28">
+          <span class="brand-name">PencilBridge</span>
+        </div>
+        <div id="pauseChip" class="chip chip-warn" hidden>PC input paused</div>
+        <div id="statusPill" class="status-pill" role="status" aria-live="polite" data-state="offline">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="statusText">Offline</span>
+        </div>
+      </header>
+
+      <nav id="toolbar" class="toolbar" aria-label="Tablet tools">
+        <div class="tool-group" role="group" aria-label="Mouse button">
+          <button class="tool active" data-tool="left" type="button" aria-pressed="true" title="Draw — left click">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4.2-1L18.6 8.6a2.1 2.1 0 0 0-3-3L5.2 15.8 4 20z"/><path d="M13.6 6.6l3 3"/><path d="M4 20l1-4.2"/></svg>
+            <span>Draw</span>
+          </button>
+          <button class="tool" data-tool="right" type="button" aria-pressed="false" title="Right click">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 3v6"/><path d="M12 9h6"/><path class="fill" d="M12 3h0a6 6 0 0 1 6 6h-6V3z"/></svg>
+            <span>Right</span>
+          </button>
+          <button class="tool" data-tool="middle" type="button" aria-pressed="false" title="Middle click">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 3v7"/><rect class="fill" x="10.7" y="6.2" width="2.6" height="5" rx="1.3"/></svg>
+            <span>Middle</span>
+          </button>
+        </div>
+        <div class="tool-sep" aria-hidden="true"></div>
+        <div class="tool-group" role="group" aria-label="Zoom">
+          <button class="tool" id="zoomOut" type="button" title="Zoom out">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/><path d="M8 11h6"/></svg>
+            <span>Out</span>
+          </button>
+          <div id="zoomReadout" class="zoom-readout" aria-label="Zoom level">100%</div>
+          <button class="tool" id="zoomIn" type="button" title="Zoom in">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/><path d="M8 11h6M11 8v6"/></svg>
+            <span>In</span>
+          </button>
+          <button class="tool" id="zoomFit" type="button" title="Fit screen">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5"/><path d="M20 9V4h-5"/><path d="M4 15v5h5"/><path d="M20 15v5h-5"/></svg>
+            <span>Fit</span>
+          </button>
+        </div>
+        <div class="tool-sep" aria-hidden="true"></div>
+        <div class="tool-group" role="group" aria-label="App">
+          <button class="tool" id="openSettings" type="button" title="Settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+            <span>Setup</span>
+          </button>
+          <button class="tool" id="fullscreenBtn" type="button" title="Full screen">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg>
+            <span>Full</span>
+          </button>
+        </div>
+      </nav>
+
+      <div id="stats" class="stats-hud" hidden></div>
+    </main>
+
+    <div id="connect" class="overlay" role="dialog" aria-modal="true" aria-labelledby="connectTitle" hidden>
+      <div class="card connect-card">
+        <img class="card-logo" src="/icon-180.png?v=2" alt="" width="68" height="68">
+        <h1 id="connectTitle">Connect to your PC</h1>
+        <p class="lede">Enter the 6-character code shown in PencilBridge on your computer.</p>
+        <form id="connectForm" autocomplete="off" novalidate>
+          <label class="field-label" for="codeInput">Pairing code</label>
+          <input id="codeInput" class="code-input" type="text" inputmode="text" autocapitalize="characters" autocomplete="one-time-code" autocorrect="off" spellcheck="false" maxlength="12" placeholder="ABC123" aria-describedby="connectError">
+          <p id="connectError" class="form-error" role="alert"></p>
+          <button id="connectBtn" class="btn btn-primary" type="submit">Connect</button>
+        </form>
+        <p class="fineprint">Use the same Wi-Fi as your PC. The code protects the screen stream and mouse input on your local network.</p>
+      </div>
+    </div>
+
+    <div id="reconnect" class="overlay overlay-soft" role="alertdialog" aria-modal="true" aria-labelledby="reconnectTitle" hidden>
+      <div class="card reconnect-card">
+        <div class="spinner" aria-hidden="true"></div>
+        <h2 id="reconnectTitle">Connecting…</h2>
+        <p id="reconnectDetail" class="lede">Looking for PencilBridge on your PC.</p>
+        <div class="row-center">
+          <button id="retryBtn" class="btn btn-primary" type="button">Retry now</button>
+          <button id="changeCodeBtn" class="btn btn-ghost" type="button">Change code</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="settingsBackdrop" class="sheet-backdrop" hidden></div>
+    <aside id="settingsSheet" class="sheet" aria-label="Tablet settings" aria-hidden="true">
+      <div class="sheet-head">
+        <h2>Tablet settings</h2>
+        <button id="closeSettings" class="icon-btn" type="button" aria-label="Close settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div class="sheet-body">
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Finger drawing</div>
+            <div class="setting-desc">Draw with one finger. Two fingers still pinch and pan.</div>
+          </div>
+          <button class="switch" id="optTouch" type="button" role="switch" aria-checked="false" aria-label="Finger drawing"><span></span></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Hover cursor</div>
+            <div class="setting-desc">Move the PC pointer while Apple Pencil hovers, on supported iPads.</div>
+          </div>
+          <button class="switch" id="optHover" type="button" role="switch" aria-checked="true" aria-label="Hover cursor"><span></span></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Pen ring</div>
+            <div class="setting-desc">Show a local ring under the pen tip for instant feedback.</div>
+          </div>
+          <button class="switch" id="optRing" type="button" role="switch" aria-checked="true" aria-label="Pen ring"><span></span></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Stream stats</div>
+            <div class="setting-desc">Overlay resolution, frame rate, bandwidth and latency.</div>
+          </div>
+          <button class="switch" id="optStats" type="button" role="switch" aria-checked="false" aria-label="Stream stats"><span></span></button>
+        </div>
+        <div class="sheet-note">
+          <strong>Gestures</strong>
+          <span>Pinch with two fingers to zoom; drag with two fingers to pan while zoomed. Use <em>Fit</em> to reset.</span>
+        </div>
+        <div class="sheet-note">
+          <strong>Full screen on iPad</strong>
+          <span>Open the Share menu and choose <em>Add to Home Screen</em>, then launch PencilBridge from its icon.</span>
+        </div>
+      </div>
+      <div class="sheet-actions">
+        <button id="disconnectBtn" class="btn btn-ghost" type="button">Disconnect</button>
+        <button id="doneSettings" class="btn btn-primary" type="button">Done</button>
+      </div>
+    </aside>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>
+</body>
+</html>
