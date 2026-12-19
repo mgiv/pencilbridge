@@ -13,3 +13,5 @@ pub mod protocol;
 pub mod scheduler;
 pub mod server;
 pub mod stream;
+pub mod tls;
+pub mod trust;

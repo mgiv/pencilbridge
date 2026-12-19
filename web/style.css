@@ -535,6 +535,7 @@ svg { display: block; }
   border-color: rgba(170, 206, 255, 0.62);
 }
 .switch[aria-checked="true"] span { transform: translateX(18px); }
+.switch[aria-busy="true"] { opacity: 0.55; pointer-events: none; }
 .sheet-note {
   display: flex;
   flex-direction: column;

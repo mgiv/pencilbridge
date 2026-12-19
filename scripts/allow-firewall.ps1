@@ -1,7 +1,8 @@
 # Allow the PencilBridge release app through Windows Defender Firewall on Private networks.
 # Run from an elevated PowerShell (or: gsudo powershell -NoProfile -ExecutionPolicy Bypass -File scripts\allow-firewall.ps1).
 # This removes "Block" rules Windows created for the release exe when a first-run prompt was dismissed,
-# then adds one explicit inbound TCP 8770 allow rule for the release exe on the Private profile.
+# then adds explicit inbound TCP 8770 (HTTP) and 8771 (optional HTTPS) allow rules for the release exe
+# on the Private profile.
 
 $ErrorActionPreference = 'Stop'
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -28,11 +29,13 @@ foreach ($filter in $appFilters) {
 }
 Write-Output "Removed $removed blocking rule(s) for $exe"
 
-$ruleName = 'PencilBridge-LAN-TCP-8770'
-$existing = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
-if ($existing) { Remove-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue }
-New-NetFirewallRule -Name $ruleName -DisplayName 'PencilBridge LAN (TCP 8770)' -Description 'Allow PencilBridge iPad tablet web server on private LANs' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8770 -Program $exe -Profile Private -Enabled True | Out-Null
-Write-Output "Added inbound allow rule '$ruleName' (TCP 8770, Private profile) for $exe"
+foreach ($port in 8770, 8771) {
+    $ruleName = "PencilBridge-LAN-TCP-$port"
+    $existing = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+    if ($existing) { Remove-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue }
+    New-NetFirewallRule -Name $ruleName -DisplayName "PencilBridge LAN (TCP $port)" -Description 'Allow PencilBridge iPad tablet web server on private LANs' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -Program $exe -Profile Private -Enabled True | Out-Null
+    Write-Output "Added inbound allow rule '$ruleName' (TCP $port, Private profile) for $exe"
+}
 
 # Report the remaining rules for this exe.
 $remaining = @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object {

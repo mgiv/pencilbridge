@@ -19,6 +19,15 @@ capture and mouse input.
 | X11 integration tests | — | Opt-in via `PENCILBRIDGE_X11_TESTS=1` on an isolated Xvfb display | — |
 | CI | `windows-latest` build + tests | `ubuntu-latest` build + tests under `xvfb-run` | — |
 
+Shared, OS-independent additions (Windows and Linux): **optional HTTPS** via
+rustls/ring + tokio-rustls (built-in rcgen local CA or custom PEM cert/key) and
+**trusted devices** (SHA-256-hashed 256-bit tokens). Persistent files live in
+the shared config dir (`%APPDATA%\PencilBridge` on Windows,
+`~/.config/pencilbridge` on Linux, overridable with
+`PENCILBRIDGE_CONFIG_DIR`): `trusted-devices.json` and `tls/ca.pem`,
+`tls/ca-key.pem` (0600 on Unix). No OS TLS store or native crypto backend is
+required.
+
 ### Linux backend details and current limits
 
 - **Session type:** the Linux backend talks to the X server named by `DISPLAY`.

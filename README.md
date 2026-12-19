@@ -31,9 +31,9 @@ cargo build --release --locked
 .\target\release\pencilbridge.exe
 ```
 
-1. Allow PencilBridge through Windows Firewall for **Private** networks when prompted. If you dismissed that prompt earlier, run `gsudo powershell -NoProfile -ExecutionPolicy Bypass -File scripts\allow-firewall.ps1` once: Windows remembers a dismissed prompt as a **Block** rule, and block rules override allow rules. The script removes those block rules and adds one inbound TCP 8770 allow rule on Private networks for the release exe.
+1. Allow PencilBridge through Windows Firewall for **Private** networks when prompted. If you dismissed that prompt earlier, run `gsudo powershell -NoProfile -ExecutionPolicy Bypass -File scripts\allow-firewall.ps1` once: Windows remembers a dismissed prompt as a **Block** rule, and block rules override allow rules. The script removes those block rules and adds inbound TCP 8770 (HTTP) and 8771 (optional HTTPS) allow rules on Private networks for the release exe.
 2. Add PencilBridge to the Start Menu (current user) once: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-start-menu.ps1`. It creates **PencilBridge** in Start → All apps with the app icon and points at the release exe.
-3. The Rune window shows a QR code, the address `http://<pc-ip>:8770` and a six-character pairing code.
+3. The Rune window shows a QR code, the address `http://<pc-ip>:8770` and a six-letter pairing code.
 4. On the iPad, scan the QR code with Camera (it opens the invite link), or open the address in Safari and type the pairing code.
 5. For a full-screen tablet, use **Share → Add to Home Screen** and launch PencilBridge from the Home Screen icon. The Home Screen, Safari tab and web app manifest use the same PencilBridge icon as the Windows app.
 
@@ -49,7 +49,7 @@ cargo build --release --locked
 ./target/release/pencilbridge
 ```
 
-Optional: add an application-menu entry with `bash scripts/install-linux-desktop.sh` (after building). If a firewall is enabled, allow TCP 8770 on trusted LAN interfaces only (for example `sudo ufw allow from <your-lan-subnet> to any port 8770 proto tcp`). Then open the QR link or `http://<pc-ip>:8770` on the iPad/browser. The release binary prints the invite URL and pairing code when started from a terminal.
+Optional: add an application-menu entry with `bash scripts/install-linux-desktop.sh` (after building). If a firewall is enabled, allow TCP 8770 (and 8771 if using HTTPS) on trusted LAN interfaces only (for example `sudo ufw allow from <your-lan-subnet> to any port 8770 proto tcp` and `sudo ufw allow from <your-lan-subnet> to any port 8771 proto tcp`). Then open the QR link or `http://<pc-ip>:8770` on the iPad/browser. The release binary prints the invite URL and pairing code when started from a terminal.
 
 Linux limitations at this stage: X11/XWayland only (native Wayland is not supported), the captured image does not composite the cursor yet, and capture allocates a fresh image per frame (higher CPU/memory than the Windows GDI pool). See [docs/PLATFORMS.md](docs/PLATFORMS.md) for backend details and what is needed to add a Wayland backend.
 
@@ -64,6 +64,20 @@ Linux limitations at this stage: X11/XWayland only (native Wayland is not suppor
 Put the Apple Pencil on the mirrored screen to draw. The right-hand toolbar switches the mouse button (Draw = left, Right, Middle), zooms/pans, fits the screen and opens settings. Two fingers pinch to zoom and pan while zoomed; when **Finger drawing** is off (default), fingers and palms never draw.
 
 The **Mouse input** switch in the PC app arms or pauses input injection. Turning it off, disconnecting the iPad or closing the app releases any held mouse button.
+
+### Trusted devices
+
+After connecting, open **Setup** on the tablet and turn on **Trusted device**. The browser stores a random 256-bit device token in `localStorage`; the PC stores only its SHA-256 hash in `trusted-devices.json` under the platform config directory. On the next visit the tablet sends that token instead of the pairing code, so it reconnects without the PIN even after the PC restarts. Turn the switch off on the tablet to revoke its token, or use **Forget all** next to **Trusted devices** in the PC's Connect card to revoke every device (the card shows the current count).
+
+### HTTPS (optional)
+
+HTTPS runs alongside the normal HTTP listener. Start PencilBridge with `PENCILBRIDGE_HTTPS=1` (HTTPS listens on 8771 by default; change it with `PENCILBRIDGE_HTTPS_PORT`). On first start PencilBridge creates a local CA in `<config-dir>/tls/` and serves its certificate over HTTP:
+
+1. With the iPad on the same Wi-Fi, open `http://<pc-ip>:8770/ca.cer` in Safari, allow the download, then install the profile in **Settings → Profile Downloaded**.
+2. Enable full trust in **Settings → General → About → Certificate Trust Settings** for **PencilBridge Local CA**.
+3. Make sure TCP 8771 (HTTPS) is allowed through the PC firewall, then scan the new QR code or open the printed invite URL: it now uses `https://<pc-ip>:8771/?k=<code>`, the tablet connects over `wss://`, and the PC card shows **HTTPS** instead of **LAN only**.
+
+The local CA (`ca.pem`, `ca-key.pem`) persists in the config directory while a fresh one-year leaf certificate is generated on each start for the current LAN IP and hostname, so changing networks does not require reinstalling the CA (restart after the PC's IP changes). To use a certificate you already manage (mkcert, Tailscale, a public CA with DNS-01, etc.), set `PENCILBRIDGE_TLS_CERT` and `PENCILBRIDGE_TLS_KEY` to PEM files; that also enables HTTPS automatically. Public ACME/Let's Encrypt cannot issue a certificate for a bare LAN IP, which is why the built-in option uses a local CA.
 
 ## How it works
 
@@ -116,14 +130,14 @@ Presets: Saver (1024×576, 4:2:0 complete frames, ~2 MB/s background budget, 20 
 ### Wire format
 
 - Server → client WebSocket binary packets: **Full** (type 1, 16-byte header), **Tile** (type 2, 19-byte header) and **Band** (type 3, 24-byte header, four horizontal JPEG bands sharing a frame sequence). All integers are little-endian.
-- Capability negotiation: the updated PWA connects with `/ws?k=<code>&v=2` and advertises band support. The server only emits band frames while every connected client advertised `v>=2`; otherwise (cached older PWA, or a script omitting `v`) it falls back to single-JPEG Full frames, which the v2 client also understands. A client that lags the broadcast ring is drained and resumed at the next complete-frame boundary.
-- Client → server JSON text: pointer messages (`down`/`move`/`up`/`hover`/`cancel`, normalized `x`/`y`, optional button/pressure/pointer/seq) and `{"type":"ping","t":…}` every 2 s. Server JSON: `hello` (protocol/version/geometry) and `pong` (echoed `t`, input-armed state, server clock). The server also sends a WebSocket protocol Ping every 10 s and closes connections silent for three intervals (at least 30 s).
+- Authentication and capability negotiation: the updated PWA connects with `/ws?k=<code>&v=2` for the pairing code or `/ws?d=<device-token>&v=2` for a trusted device, and advertises band support. The server only emits band frames while every connected client advertised `v>=2`; otherwise (cached older PWA, or a script omitting `v`) it falls back to single-JPEG Full frames, which the v2 client also understands. A client that lags the broadcast ring is drained and resumed at the next complete-frame boundary.
+- Client → server JSON text: pointer messages (`down`/`move`/`up`/`hover`/`cancel`, normalized `x`/`y`, optional button/pressure/pointer/seq), `{"type":"ping","t":…}` every 2 s, and trusted-device control `{"type":"trust","name":"…"}` / `{"type":"untrust","token":"…"}`. Server JSON: `hello` (protocol/version/geometry), `pong` (echoed `t`, input-armed state, server clock), and `trusted` (id/token/name) / `untrusted` (revoked) / `trust_error` (message). The server also sends a WebSocket protocol Ping every 10 s and closes connections silent for three intervals (at least 30 s).
 
 The complete byte layouts, message fields, band compositing rules, lag recovery and keepalive behavior are documented in **[docs/PROTOCOL.md](docs/PROTOCOL.md)**.
 
 ### Security and limits
 
-- Pairing code: six characters from an unambiguous alphabet, required by the WebSocket upgrade; static files and `/health` are unauthenticated. The code is stored in the tablet browser's `localStorage`; scanning the QR link saves it automatically. **LAN only:** there is no TLS or rate limiting, so do not expose port 8770 to the internet; use it on a trusted home/office network.
+- Pairing code: six letters from an unambiguous alphabet (no digits), required by the WebSocket upgrade unless a trusted-device token is presented; static files, `/health`, `/ca.cer` and `/ca.crt` are unauthenticated. The code is stored in the tablet browser's `localStorage`; scanning the QR link saves it automatically. Trusted-device tokens are 256-bit random values stored only as SHA-256 hashes on the PC. **LAN only:** HTTP is unencrypted by default and there is no rate limiting, so enable HTTPS for encrypted transport and never expose the ports to the internet; use it on a trusted home/office network.
 - Input is real mouse input: mouse buttons and absolute pointer movement (Apple Pencil tip = left click by default, stylus eraser button = right click). Pressure and pointer type are sent and shown in the UI, but the Windows and X11 mouse-injection paths have no pressure channel, so pressure-sensitive brushes see mouse input. Pressure/tilt via platform pen APIs is not implemented yet.
 - Hover cursor requires an Apple Pencil hover-capable iPad (M2/M4 iPad Pro or newer); it can be turned off in Setup. On other tablets/iPads the pointer moves on touch/drag.
 - Apple Pencil single-tap interaction works like a click. Drawing apps that capture the pointer receive drags/curves; the browser client sends coalesced pointer samples when Safari provides them.
@@ -136,11 +150,15 @@ Optional environment variables (same on Windows and Linux):
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PENCILBRIDGE_PORT` | `8770` | LAN listen port. `0` binds an ephemeral port (prints the actual URL). |
-| `PENCILBRIDGE_TOKEN` | random 6 chars | Fixed pairing code (alphanumeric, uppercased, max 12 characters). |
+| `PENCILBRIDGE_TOKEN` | random 6 letters | Fixed pairing code (letters only, uppercased, max 12 characters; digits are stripped). |
 | `PENCILBRIDGE_QUALITY` | `balanced` | `saver`, `balanced` or `crisp`. |
 | `PENCILBRIDGE_MONITOR` | `0` | Zero-based display index (primary is 0). |
 | `PENCILBRIDGE_INPUT` | `1` | Set `0` to start with mouse injection paused. |
 | `PENCILBRIDGE_PUBLIC_HOST` | detected LAN IP | Host shown in the pairing URL/QR. |
+| `PENCILBRIDGE_HTTPS` | off | Set `1` to serve HTTPS alongside HTTP using the built-in local CA. |
+| `PENCILBRIDGE_HTTPS_PORT` | `8771` | HTTPS listen port (`0` binds an ephemeral port). |
+| `PENCILBRIDGE_TLS_CERT` / `PENCILBRIDGE_TLS_KEY` | unset | Paths to PEM certificate (chain) and private key; set both to use a custom certificate and enable HTTPS. |
+| `PENCILBRIDGE_CONFIG_DIR` | `%APPDATA%\PencilBridge` (Windows) / `~/.config/pencilbridge` (Linux) | Persistent trusted-device store and local TLS CA. |
 
 ## Development and verification
 
@@ -177,9 +195,9 @@ cargo run --release --example bench_live -- crisp 3 # real capture + WebSocket o
 Live smoke test (server must be running; read-only, sends no pointer input). Release builds are windowed apps, so start them with `Start-Process` (or from the Start Menu) on Windows and quit from the tray menu afterwards; on Linux start `./target/release/pencilbridge &` and quit from the tray or terminate the process:
 
 ```powershell
-$env:PENCILBRIDGE_TOKEN = 'TEST12'
+$env:PENCILBRIDGE_TOKEN = 'TESTAB'
 Start-Process .\target\release\pencilbridge.exe
-node scripts\smoke.mjs http://127.0.0.1:8770 TEST12
+node scripts\smoke.mjs http://127.0.0.1:8770 TESTAB
 ```
 
 ### Layout
@@ -199,6 +217,8 @@ src/scheduler.rs   pen-predicted foveated tile scheduler (PPTD) + tests
 src/stream.rs      TurboJPEG scratch/pool, parallel tile & band encoding, resize, preview, pipeline
 src/server.rs      axum HTTP + WebSocket server, embedded client assets, band capability
 src/protocol.rs    binary Full/Tile/Band packets + JSON message formats
+src/trust.rs       trusted-device token hashes + persistent store
+src/tls.rs         optional HTTPS listener, local CA/leaf generation, custom PEM loading
 src/dialog.rs      native startup-error message box (Windows)
 examples/bench_pipeline.rs  headless synthetic complete-frame/tile benchmark
 examples/bench_live.rs      headless real-capture WebSocket throughput/memory benchmark
@@ -220,9 +240,10 @@ Rune is pre-release and pinned to `c92399f51528be7fd49a7d9937865f9037f44337` wit
 ## Troubleshooting
 
 - **Tablet cannot open the page (Windows)** — allow `pencilbridge.exe` through Windows Defender Firewall on Private networks, confirm both devices are on the same subnet and that the Wi-Fi access point does not isolate clients. `http://127.0.0.1:8770/health` works only from the PC itself.
-- **Tablet cannot open the page (Linux)** — check the distribution firewall (for example `sudo ufw status`) and allow TCP 8770 from your LAN only; confirm both devices are on the same subnet and that the access point does not isolate clients.
+- **Tablet cannot open the page (Linux)** — check the distribution firewall (for example `sudo ufw status`) and allow TCP 8770 (plus 8771 for HTTPS) from your LAN only; confirm both devices are on the same subnet and that the access point does not isolate clients.
 - **Linux capture error / cannot connect to X11 display** — the Linux backend needs an X11 session or XWayland with `DISPLAY` set. A Wayland-only session is not supported yet; choose an “X11 session” at the login screen or use XWayland. In WSL2, ensure the test uses an X server over TCP as shown above.
-- **“That code was not accepted”** — the PC restarted with a new random code; enter the code shown in the app (or set `PENCILBRIDGE_TOKEN`).
+- **“That code was not accepted”** — codes are letters only and the PC restarted with a new random code; enter the code shown in the app (or set `PENCILBRIDGE_TOKEN`). If a trusted device was forgotten on the PC, reconnect with the pairing code to trust it again.
+- **HTTPS certificate warning on iPad** — install and fully trust the local CA from `http://<pc-ip>:8770/ca.cer` as described under HTTPS, or set `PENCILBRIDGE_TLS_CERT`/`PENCILBRIDGE_TLS_KEY` to a certificate the iPad already trusts.
 - **Laggy stream** — choose Balanced or Saver, lower tablet zoom to Fit, or improve Wi-Fi signal; the title bar shows live bandwidth. Crisp complete frames are 1080p 4:4:4 JPEGs; Balanced uses less bandwidth and Saver is lightest. With the PC wired to the router and tablet on 5 GHz, static desktop updates are usually one or two tiles (a few KB each).
 - **Capture error (Windows)** — protected DRM surfaces cannot be captured by GDI; choose another display or close the protected window.
 - **Port already in use** — set `PENCILBRIDGE_PORT` to a free port. Fatal startup errors in the Windows release build also show a native message box; on Linux they are printed to stderr.

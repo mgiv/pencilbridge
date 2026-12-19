@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Smoke test against a running PencilBridge server. Read-only: it never sends pointer input.
 // Usage: node scripts/smoke.mjs [baseUrl] [token]
-// Example: node scripts/smoke.mjs http://127.0.0.1:8770 TEST12
+// Example: node scripts/smoke.mjs http://127.0.0.1:8770 TESTAB
 
 const base = (process.argv[2] || process.env.PENCILBRIDGE_URL || 'http://127.0.0.1:8770').replace(/\/$/, '');
 const token = process.argv[3] || process.env.PENCILBRIDGE_TOKEN || '';

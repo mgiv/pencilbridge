@@ -16,16 +16,22 @@ encoders/parsers and round-trip tests, and `web/app.js` is the reference client.
 | `/manifest.webmanifest` | PWA manifest. |
 | `/icon-180.png`, `/apple-touch-icon*.png`, `/icon-192.png`, `/icon-512.png`, `/icon-maskable-512.png`, `/icon-32.png`, `/favicon.ico` | Icons (cached 1 day). |
 | `/health` | Unauthenticated JSON health snapshot (see below). |
-| `/ws?k=<pairing-code>[&v=2]` | WebSocket stream + input + control. Returns HTTP 401 when the pairing code is wrong. |
+| `/ca.cer`, `/ca.crt` | Built-in local CA certificate (DER/PEM) when HTTPS runs with a generated CA; 404 otherwise. Unauthenticated so an iPad can install the CA before trusting HTTPS. |
+| `/ws?k=<pairing-code>[&v=2]` | WebSocket stream + input + control with the pairing code. Returns HTTP 401 when the code or trusted-device token is wrong. |
+| `/ws?d=<device-token>[&v=2]` | Same WebSocket authenticated with a trusted-device token issued by a `trust` request. |
 
 `/health` response fields: `ok`, `name`, `version`, `protocol`, `stream: { width, height }`, `live`, `sleeping`.
 
-Security is LAN-only: no TLS, no rate limiting, static assets and `/health` are
-unauthenticated. The WebSocket requires the pairing code shown in the PC app.
+Security note: HTTPS is optional (`PENCILBRIDGE_HTTPS=1` or custom PEM
+cert/key); the same router is served on both listeners. Pairing codes are six
+letters (no digits). Static assets, `/health` and the CA download endpoints are
+unauthenticated; the WebSocket requires a pairing code or trusted-device token.
+The server is intended for a trusted LAN and has no rate limiting.
 
 ## WebSocket handshake and capabilities
 
-1. The client connects to `/ws?k=<code>`. The updated PWA adds `&v=2`.
+1. The client connects to `/ws?k=<code>`, or `/ws?d=<device-token>` when
+   this browser is a trusted device. The updated PWA adds `&v=2`.
 2. The server subscribes the connection to the stream broadcast, registers the
    client (waking capture/encoder from idle sleep and requesting a fresh full
    frame), and sends a JSON text `hello`:
@@ -154,6 +160,44 @@ The client sends this roughly every 2 s. The server replies:
 `t` is echoed for RTT measurement; `input` reports whether mouse injection is
 armed; `server_ms` is the server's monotonic millisecond clock.
 
+## Trusted devices
+
+A browser can ask the PC to remember it so future connections skip the pairing
+code. Requests are accepted on any authenticated WebSocket connection:
+
+```json
+{ "type": "trust", "name": "iPad Safari" }
+```
+
+The server generates a 256-bit random device token, stores only its SHA-256
+hash (with the sanitized name, id and timestamps) in
+`<config-dir>/trusted-devices.json`, and replies once with the plaintext token:
+
+```json
+{ "type": "trusted", "id": "…", "token": "64-hex-chars", "name": "iPad Safari" }
+```
+
+The browser keeps the token in `localStorage` and connects with
+`/ws?d=<token>&v=2` instead of `k=`. If a connection authenticated with a
+device token asks to trust again, its old record is revoked first. Trust and
+untrust replies include `{"type":"trust_error","message":"…"}` on failure
+(for example, if the store cannot be written).
+
+To forget a device:
+
+```json
+{ "type": "untrust", "token": "64-hex-chars" }
+```
+
+The server removes the matching record and replies
+`{"type":"untrusted","revoked":true}` (or `false` if it was already gone).
+Omitting `token` revokes the device tied to the current connection, if any.
+The PC UI's **Forget all** clears the store; a revoked token then gets HTTP 401
+on the next WebSocket upgrade, and the client falls back to the pairing code.
+Trusted devices are independent of the pairing code: `PENCILBRIDGE_TOKEN` can
+change without re-trusting a device, and clearing the trusted list does not
+change the pairing code.
+
 ## WebSocket keepalive
 
 The server sends a WebSocket protocol-level **Ping** every 10 s
@@ -188,3 +232,6 @@ display at 1080p height becomes 1728×1080.
   frames.
 - `scripts/smoke.mjs` intentionally connects without `v=2` and verifies the
   legacy Full-frame path.
+- Older cached PWA clients do not know `trust`/`untrust` messages; the server
+  ignores unknown JSON from them, and they continue to authenticate with `k=`.
+  The `trusted` reply token is only sent after an explicit `trust` request.

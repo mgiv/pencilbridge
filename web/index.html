@@ -14,8 +14,8 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png?v=2">
   <link rel="icon" href="/favicon.ico?v=2" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png?v=2">
-  <link rel="stylesheet" href="/style.css?v=3">
-  <script src="/app.js?v=3" defer></script>
+  <link rel="stylesheet" href="/style.css?v=4">
+  <script src="/app.js?v=4" defer></script>
 </head>
 <body>
   <div id="app" class="app">
@@ -91,10 +91,10 @@
       <div class="card connect-card">
         <img class="card-logo" src="/icon-180.png?v=2" alt="" width="68" height="68">
         <h1 id="connectTitle">Connect to your PC</h1>
-        <p class="lede">Enter the 6-character code shown in PencilBridge on your computer.</p>
+        <p class="lede">Enter the 6-letter code shown in PencilBridge on your computer.</p>
         <form id="connectForm" autocomplete="off" novalidate>
           <label class="field-label" for="codeInput">Pairing code</label>
-          <input id="codeInput" class="code-input" type="text" inputmode="text" autocapitalize="characters" autocomplete="one-time-code" autocorrect="off" spellcheck="false" maxlength="12" placeholder="ABC123" aria-describedby="connectError">
+          <input id="codeInput" class="code-input" type="text" inputmode="text" autocapitalize="characters" autocomplete="one-time-code" autocorrect="off" spellcheck="false" maxlength="12" placeholder="ABCDEF" aria-describedby="connectError">
           <p id="connectError" class="form-error" role="alert"></p>
           <button id="connectBtn" class="btn btn-primary" type="submit">Connect</button>
         </form>
@@ -150,6 +150,13 @@
             <div class="setting-desc">Overlay resolution, frame rate, bandwidth and latency.</div>
           </div>
           <button class="switch" id="optStats" type="button" role="switch" aria-checked="false" aria-label="Stream stats"><span></span></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Trusted device</div>
+            <div class="setting-desc" id="trustDesc">Remember this iPad so it can reconnect without the pairing code.</div>
+          </div>
+          <button class="switch" id="optTrust" type="button" role="switch" aria-checked="false" aria-label="Trusted device"><span></span></button>
         </div>
         <div class="sheet-note">
           <strong>Gestures</strong>

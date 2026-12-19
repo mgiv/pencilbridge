@@ -244,6 +244,17 @@ pub enum ClientMessage {
     },
     /// Application-level ping; echoed back with a pong.
     Ping { t: f64 },
+    /// Ask the PC to remember this browser as a trusted device. The reply is
+    /// a trusted message carrying a one-time device token the browser stores.
+    Trust {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Forget a trusted device token (sent by the tablet when disabling trust).
+    Untrust {
+        #[serde(default)]
+        token: Option<String>,
+    },
 }
 
 /// Server control replies (JSON text frames).
@@ -255,6 +266,32 @@ pub fn hello_json(version: &str, width: u32, height: u32, monitor: usize) -> Str
         "width": width,
         "height": height,
         "monitor": monitor,
+    })
+    .to_string()
+}
+
+pub fn trusted_json(id: &str, token: &str, name: &str) -> String {
+    serde_json::json!({
+        "type": "trusted",
+        "id": id,
+        "token": token,
+        "name": name,
+    })
+    .to_string()
+}
+
+pub fn untrusted_json(revoked: bool) -> String {
+    serde_json::json!({
+        "type": "untrusted",
+        "revoked": revoked,
+    })
+    .to_string()
+}
+
+pub fn trust_error_json(message: &str) -> String {
+    serde_json::json!({
+        "type": "trust_error",
+        "message": message,
     })
     .to_string()
 }
@@ -371,5 +408,21 @@ mod tests {
         );
         let p: ClientMessage = serde_json::from_str(r#"{"type":"ping","t":1.5}"#).unwrap();
         assert_eq!(p, ClientMessage::Ping { t: 1.5 });
+        let trust: ClientMessage =
+            serde_json::from_str(r#"{"type":"trust","name":"iPad Safari"}"#).unwrap();
+        assert_eq!(
+            trust,
+            ClientMessage::Trust {
+                name: Some("iPad Safari".into())
+            }
+        );
+        let untrust: ClientMessage =
+            serde_json::from_str(r#"{"type":"untrust","token":"abcd"}"#).unwrap();
+        assert_eq!(
+            untrust,
+            ClientMessage::Untrust {
+                token: Some("abcd".into())
+            }
+        );
     }
 }

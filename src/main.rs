@@ -220,6 +220,7 @@ fn poll(s: &mut UiState, _t: f64, tx: &mut Tx) -> bool {
         || a.last_tick_hot != b.last_tick_hot
         || a.last_tick_full != b.last_tick_full
         || a.clients != b.clients
+        || a.trusted_count != b.trusted_count
         || a.capture_status != b.capture_status
         || a.capture_error != b.capture_error
         || a.input_enabled != b.input_enabled
@@ -504,6 +505,8 @@ fn preview_card(s: &UiState, p: &Palette) -> El {
 
 fn connect_card(s: &UiState, p: &Palette) -> El {
     let copied = s.copied_until_ms > s.snap.now_ms;
+    let secured = s.shared.base_url.starts_with("https://");
+    let trusted_count = s.snap.trusted_count;
     let code_font = if s.shared.token.len() > 9 {
         13.0
     } else if s.shared.token.len() > 8 {
@@ -532,7 +535,11 @@ fn connect_card(s: &UiState, p: &Palette) -> El {
                         .color(p.text),
                 )
                 .child(el().grow(1.0))
-                .child(pill("LAN only", p.muted, p.well, 10.5)),
+                .child(if secured {
+                    pill("HTTPS", p.blue, p.blue_soft, 10.5)
+                } else {
+                    pill("LAN only", p.muted, p.well, 10.5)
+                }),
         )
         .child(
             row()
@@ -615,6 +622,47 @@ fn connect_card(s: &UiState, p: &Palette) -> El {
                     })
                     .font(style(12.5, 600.0))
                     .color(if copied { p.blue } else { p.text }),
+                ),
+        )
+        .child(
+            row()
+                .key("trusted-devices")
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(format!("Trusted devices: {trusted_count}"))
+                        .font(style(11.0, 500.0))
+                        .color(p.muted),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    el().key("forget-trusted")
+                        .role("button")
+                        .label("Forget trusted devices")
+                        .focusable(trusted_count > 0)
+                        .disabled(trusted_count == 0)
+                        .opacity(if trusted_count > 0 { 1.0 } else { 0.45 })
+                        .h(26.0)
+                        .px(10.0)
+                        .center()
+                        .radius(8.0)
+                        .fill(p.panel_hi)
+                        .border(1.0, p.line)
+                        .hover(p.hover)
+                        .press_scale(0.97)
+                        .on_press_tx(|s: &mut UiState, _tx: &mut Tx| {
+                            if s.snap.trusted_count == 0 {
+                                return;
+                            }
+                            let _ = s.shared.trust.clear();
+                            s.shared.wake_ui();
+                        })
+                        .child(
+                            text("Forget all")
+                                .font(style(11.0, 600.0))
+                                .color(if trusted_count > 0 { p.text } else { p.faint }),
+                        ),
                 ),
         )
 }
@@ -1032,6 +1080,36 @@ fn start_live() -> Result<Arc<AppShared>, String> {
         .map(|v| v != "0")
         .unwrap_or(true);
 
+    let cert_path = std::env::var("PENCILBRIDGE_TLS_CERT")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let key_path = std::env::var("PENCILBRIDGE_TLS_KEY")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let custom_tls = match (cert_path, key_path) {
+        (Some(cert), Some(key)) => Some((
+            std::path::PathBuf::from(cert),
+            std::path::PathBuf::from(key),
+        )),
+        (None, None) => None,
+        _ => {
+            return Err(
+                "set both PENCILBRIDGE_TLS_CERT and PENCILBRIDGE_TLS_KEY (PEM files)".into(),
+            );
+        }
+    };
+    let https_requested = std::env::var("PENCILBRIDGE_HTTPS")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    let https_enabled = https_requested || custom_tls.is_some();
+
     let listener = TcpListener::bind(("0.0.0.0", port))
         .map_err(|e| format!("could not listen on LAN port {port}: {e}"))?;
     listener
@@ -1042,18 +1120,91 @@ fn start_live() -> Result<Arc<AppShared>, String> {
         .map_err(|e| format!("listener address failed: {e}"))?
         .port();
     let lan_ip = detect_lan_ip();
-    let shared = AppShared::new_live(
-        monitors,
-        token,
-        actual_port,
-        lan_ip,
-        quality,
-        monitor_idx,
-        input_enabled,
-    );
-    shared.start_services(listener)?;
+
+    let mut tls_setup: Option<(TcpListener, Arc<rustls::ServerConfig>, u16)> = None;
+    let mut local_ca: Option<(Vec<u8>, Vec<u8>)> = None;
+    if https_enabled {
+        let https_port = match std::env::var("PENCILBRIDGE_HTTPS_PORT") {
+            Ok(raw) => raw
+                .parse::<u16>()
+                .map_err(|_| format!("invalid PENCILBRIDGE_HTTPS_PORT: {raw}"))?,
+            Err(_) => {
+                if port == 0 {
+                    0
+                } else {
+                    8771
+                }
+            }
+        };
+        let https_listener = TcpListener::bind(("0.0.0.0", https_port)).map_err(|e| {
+            format!(
+                "could not listen for HTTPS on port {https_port}: {e} (set PENCILBRIDGE_HTTPS_PORT to a free port)"
+            )
+        })?;
+        let https_actual_port = https_listener
+            .local_addr()
+            .map_err(|e| format!("HTTPS listener address failed: {e}"))?
+            .port();
+        let config = if let Some((cert, key)) = custom_tls {
+            pencilbridge::tls::custom_certificate(&cert, &key)?
+        } else {
+            let tls_dir = pencilbridge::trust::config_dir().join("tls");
+            let mut hosts = vec![lan_ip.clone()];
+            if let Ok(host) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+                let host = host.trim().to_owned();
+                if !host.is_empty() {
+                    hosts.push(host.clone());
+                    hosts.push(format!("{host}.local"));
+                }
+            }
+            let local = pencilbridge::tls::local_certificate(&tls_dir, &hosts)?;
+            local_ca = Some((local.ca_der, local.ca_pem));
+            local.config
+        };
+        tls_setup = Some((https_listener, config, https_actual_port));
+    }
+    let (public_port, tls_serve) = match tls_setup {
+        Some((listener, config, https_port)) => (https_port, Some((listener, config))),
+        None => (actual_port, None),
+    };
+    let shared = if https_enabled {
+        AppShared::new_live_https(
+            monitors,
+            token,
+            public_port,
+            lan_ip.clone(),
+            quality,
+            monitor_idx,
+            input_enabled,
+        )
+    } else {
+        AppShared::new_live(
+            monitors,
+            token,
+            actual_port,
+            lan_ip.clone(),
+            quality,
+            monitor_idx,
+            input_enabled,
+        )
+    };
+    if let Err(e) = shared.trust.load_default() {
+        eprintln!("PencilBridge: trusted devices not loaded: {e}");
+    }
+    if let Some((der, pem)) = local_ca {
+        shared.set_ca_certificate(der, pem);
+    }
+    shared.start_services_with_tls(listener, tls_serve)?;
     println!("PencilBridge: open {} on your iPad", shared.invite_url);
     println!("PencilBridge: pairing code {}", shared.token);
+    if https_enabled {
+        println!("PencilBridge: HTTPS listening on port {public_port}");
+        if shared.ca_cert_der.get().is_some() {
+            println!(
+                "PencilBridge: install the local CA from http://{lan_ip}:{actual_port}/ca.cer on your iPad to trust HTTPS"
+            );
+        }
+    }
     Ok(shared)
 }
 
@@ -1276,6 +1427,7 @@ mod tests {
             "Display 1 (1920×1080)",
             "Display 2 (1440×900)",
             "Copy invite link",
+            "Forget trusted devices",
         ] {
             assert!(tree.contains(label), "missing accessible control: {label}");
         }
@@ -1293,10 +1445,27 @@ mod tests {
             "display-0",
             "display-1",
             "copy-link",
+            "trusted-devices",
+            "forget-trusted",
             "tips",
         ] {
             assert!(rt.find(key).is_some(), "missing keyed element: {key}");
         }
+    }
+
+    #[test]
+    fn trusted_devices_count_and_forget_all_work() {
+        let mut rt = runtime();
+        rt.state.shared.trust.issue("Test iPad").unwrap();
+        rt.state.shared.wake_ui();
+        rt.frame(0.2);
+        assert_eq!(rt.state.snap.trusted_count, 1);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Trusted devices: 1"));
+        tap(&mut rt, "forget-trusted");
+        rt.frame(0.2);
+        assert!(rt.state.shared.trust.is_empty());
+        assert_eq!(rt.state.snap.trusted_count, 0);
     }
 
     #[test]
@@ -1379,7 +1548,7 @@ mod tests {
     fn sleeping_state_is_shown_in_the_ui() {
         let shared = AppShared::new_live(
             monitors(),
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Balanced,

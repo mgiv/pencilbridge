@@ -3,6 +3,7 @@
   'use strict';
 
   const TOKEN_KEY = 'pencilbridge.token';
+  const DEVICE_KEY = 'pencilbridge.device';
   const SETTINGS_KEY = 'pencilbridge.settings';
   const MIN_ZOOM = 1;
   const MAX_ZOOM = 4;
@@ -19,15 +20,18 @@
     connect: $('connect'), connectForm: $('connectForm'), codeInput: $('codeInput'), connectError: $('connectError'), connectBtn: $('connectBtn'),
     reconnect: $('reconnect'), reconnectTitle: $('reconnectTitle'), reconnectDetail: $('reconnectDetail'), retryBtn: $('retryBtn'), changeCodeBtn: $('changeCodeBtn'),
     settingsBackdrop: $('settingsBackdrop'), settingsSheet: $('settingsSheet'), closeSettings: $('closeSettings'), doneSettings: $('doneSettings'),
-    optTouch: $('optTouch'), optHover: $('optHover'), optRing: $('optRing'), optStats: $('optStats'), disconnectBtn: $('disconnectBtn'),
+    optTouch: $('optTouch'), optHover: $('optHover'), optRing: $('optRing'), optStats: $('optStats'), optTrust: $('optTrust'), trustDesc: $('trustDesc'), disconnectBtn: $('disconnectBtn'),
     toast: $('toast'),
   };
   const toolButtons = Array.from(document.querySelectorAll('.tool[data-tool]'));
 
   const state = {
     token: '',
+    deviceToken: '',
+    trusted: false,
+    trustPending: false,
+    preferCodeOnce: false,
     ws: null,
-    wsToken: '',
     connected: false,
     connecting: false,
     hasEverConnected: false,
@@ -87,7 +91,10 @@
     try { localStorage.removeItem(key); } catch (_) {}
   }
   function normalizeCode(value) {
-    return String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return String(value || '').toUpperCase().replace(/[^A-Z]/g, '');
+  }
+  function normalizeDeviceToken(value) {
+    return String(value || '').trim().toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 64);
   }
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
 
@@ -113,6 +120,19 @@
     els.optStats.setAttribute('aria-checked', String(state.settings.showStats));
     applyRing();
     refreshHud();
+    applyTrustUi();
+  }
+  function applyTrustUi() {
+    if (!els.optTrust) return;
+    els.optTrust.setAttribute('aria-checked', String(state.trusted));
+    els.optTrust.setAttribute('aria-busy', String(state.trustPending));
+    if (els.trustDesc) {
+      els.trustDesc.textContent = state.trustPending
+        ? 'Updating trusted device...'
+        : state.trusted
+          ? 'This iPad can reconnect without the pairing code.'
+          : 'Remember this iPad so it can reconnect without the pairing code.';
+    }
   }
   function toggleSetting(name) {
     if (!Object.prototype.hasOwnProperty.call(state.settings, name)) return;
@@ -163,6 +183,7 @@
     els.reconnect.hidden = true;
     els.connect.hidden = false;
     els.codeInput.value = normalizeCode(prefill || state.token || '').slice(0, 12);
+    els.codeInput.placeholder = state.deviceToken && !els.codeInput.value ? 'Trusted device - tap Connect' : 'ABCDEF';
     els.connectError.textContent = error || '';
     setConnectBusy(false);
     updateStatus();
@@ -464,9 +485,49 @@
 
   // ---------- connection ----------
 
-  function wsUrl(token) {
+  function wsUrl(code, deviceToken) {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return proto + '//' + location.host + '/ws?k=' + encodeURIComponent(token) + '&v=2';
+    const query = deviceToken
+      ? 'd=' + encodeURIComponent(deviceToken)
+      : 'k=' + encodeURIComponent(code);
+    return proto + '//' + location.host + '/ws?' + query + '&v=2';
+  }
+
+  function deviceName() {
+    const ua = navigator.userAgent || '';
+    const device = /iPad/.test(ua) ? 'iPad'
+      : /iPhone/.test(ua) ? 'iPhone'
+      : /Macintosh/.test(ua) ? 'Mac'
+      : /Android/.test(ua) ? 'Android'
+      : /Windows/.test(ua) ? 'Windows'
+      : 'Browser';
+    const browser = /Edge/.test(ua) ? 'Edge'
+      : /CriOS|Chrome/.test(ua) ? 'Chrome'
+      : /Firefox/.test(ua) ? 'Firefox'
+      : /Safari/.test(ua) ? 'Safari'
+      : 'browser';
+    return device + ' ' + browser;
+  }
+
+  function toggleTrust() {
+    if (state.trustPending) return;
+    if (!state.connected || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      toast('Connect to your PC first.');
+      applyTrustUi();
+      return;
+    }
+    const payload = state.trusted
+      ? { type: 'untrust', token: state.deviceToken }
+      : { type: 'trust', name: deviceName() };
+    state.trustPending = true;
+    applyTrustUi();
+    try {
+      state.ws.send(JSON.stringify(payload));
+    } catch (_) {
+      state.trustPending = false;
+      applyTrustUi();
+      toast('Could not update trusted device.');
+    }
   }
 
   async function probeHealth() {
@@ -515,7 +576,9 @@
   async function attemptConnect() {
     if (state.connecting) return;
     if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
-    if (!state.token) { showConnect('', ''); return; }
+    const useDevice = !!state.deviceToken && !state.preferCodeOnce;
+    const credential = useDevice ? state.deviceToken : state.token;
+    if (!credential) { showConnect('', ''); return; }
     clearTimeout(state.retryTimer);
     state.retryTimer = 0;
     state.connecting = true;
@@ -543,10 +606,11 @@
       return;
     }
 
-    const token = state.token;
+    const auth = { kind: useDevice ? 'device' : 'code', value: credential };
+    state.preferCodeOnce = false;
     let ws;
     try {
-      ws = new WebSocket(wsUrl(token));
+      ws = new WebSocket(wsUrl(auth.kind === 'code' ? auth.value : '', auth.kind === 'device' ? auth.value : ''));
     } catch (_) {
       state.connecting = false;
       if (!els.connect.hidden) {
@@ -561,7 +625,6 @@
     }
     ws.binaryType = 'arraybuffer';
     state.ws = ws;
-    state.wsToken = token;
     let opened = false;
     const handshakeTimer = setTimeout(() => {
       if (state.ws === ws && !opened) { try { ws.close(); } catch (_) {} }
@@ -571,7 +634,7 @@
       if (state.ws !== ws) return;
       opened = true;
       clearTimeout(handshakeTimer);
-      onConnected(ws, token);
+      onConnected(ws, auth);
     };
     ws.onmessage = (ev) => {
       if (state.ws !== ws) return;
@@ -582,11 +645,11 @@
     ws.onclose = () => {
       clearTimeout(handshakeTimer);
       if (state.ws !== ws) return;
-      handleSocketClosed(opened, token);
+      handleSocketClosed(opened, auth);
     };
   }
 
-  function handleSocketClosed(opened, token) {
+  function handleSocketClosed(opened, auth) {
     const wasConnected = state.connected;
     state.ws = null;
     state.connected = false;
@@ -616,14 +679,30 @@
         scheduleRetry(state.retryDelay);
         return;
       }
+      if (auth.kind === 'device') {
+        storageRemove(DEVICE_KEY);
+        state.deviceToken = '';
+        state.trusted = false;
+        state.trustPending = false;
+        applyTrustUi();
+        if (state.token) {
+          state.preferCodeOnce = true;
+          state.retryDelay = 1000;
+          attemptConnect();
+          return;
+        }
+        showConnect('', 'This device is no longer trusted. Enter the pairing code shown in PencilBridge on your PC.', true);
+        updateStatus();
+        return;
+      }
       storageRemove(TOKEN_KEY);
-      state.token = token || state.token;
+      state.token = auth.value || state.token;
       showConnect(state.token, 'That code was not accepted. Enter the code shown in PencilBridge on your PC.', true);
       updateStatus();
     });
   }
 
-  function onConnected(ws, token) {
+  function onConnected(ws, auth) {
     state.connected = true;
     state.connecting = false;
     state.retryDelay = 1000;
@@ -632,7 +711,14 @@
     state.rtt = null;
     state.inputEnabled = true;
     state.hasEverConnected = true;
-    storageSet(TOKEN_KEY, token);
+    if (auth.kind === 'code') {
+      storageSet(TOKEN_KEY, auth.value);
+      state.trusted = !!state.deviceToken;
+    } else {
+      state.trusted = true;
+    }
+    state.trustPending = false;
+    applyTrustUi();
     els.connect.hidden = true;
     els.reconnect.hidden = true;
     setConnectBusy(false);
@@ -658,6 +744,29 @@
         if (!nowEnabled) cancelActivePenForPause();
       }
       updateStatus();
+    } else if (msg.type === 'trusted') {
+      const token = normalizeDeviceToken(msg.token || '');
+      state.trustPending = false;
+      if (token.length === 64) {
+        state.deviceToken = token;
+        state.trusted = true;
+        storageSet(DEVICE_KEY, token);
+        toast('Trusted: this device can skip the pairing code.');
+      } else {
+        toast('Could not trust this device.');
+      }
+      applyTrustUi();
+    } else if (msg.type === 'untrusted') {
+      state.trustPending = false;
+      state.deviceToken = '';
+      state.trusted = false;
+      storageRemove(DEVICE_KEY);
+      applyTrustUi();
+      toast(msg.revoked ? 'Device forgotten on your PC.' : 'This device was not trusted.');
+    } else if (msg.type === 'trust_error') {
+      state.trustPending = false;
+      applyTrustUi();
+      toast(msg.message ? 'Trusted device: ' + msg.message : 'Could not update trusted device.');
     } else if (msg.type === 'hello') {
       // Full frames carry their own geometry; hello is informational.
     }
@@ -1068,12 +1177,30 @@
     const stored = normalizeCode(storageGet(TOKEN_KEY) || '').slice(0, 12);
     if (stored) state.token = stored;
   }
+  function loadStoredDevice() {
+    if (state.deviceToken) return;
+    const stored = normalizeDeviceToken(storageGet(DEVICE_KEY) || '');
+    if (stored.length === 64) {
+      state.deviceToken = stored;
+      state.trusted = true;
+    } else if (stored) {
+      storageRemove(DEVICE_KEY);
+    }
+  }
 
   function bindEvents() {
     els.connectForm.addEventListener('submit', (ev) => {
       ev.preventDefault();
       if (state.connecting) return;
       const code = normalizeCode(els.codeInput.value).slice(0, 12);
+      if (!code && state.deviceToken) {
+        abortSocket();
+        state.preferCodeOnce = false;
+        state.retryDelay = 1000;
+        els.connectError.textContent = '';
+        attemptConnect();
+        return;
+      }
       if (code.length < 4) {
         els.connectError.textContent = 'Enter the pairing code shown in PencilBridge on your PC.';
         els.codeInput.focus();
@@ -1081,6 +1208,7 @@
       }
       abortSocket();
       state.token = code;
+      state.preferCodeOnce = true;
       state.retryDelay = 1000;
       els.connectError.textContent = '';
       attemptConnect();
@@ -1119,6 +1247,7 @@
       toast('Disconnected');
     });
 
+    els.optTrust.addEventListener('click', toggleTrust);
     const switchMap = { optTouch: 'touchDraws', optHover: 'hoverCursor', optRing: 'showRing', optStats: 'showStats' };
     for (const id of Object.keys(switchMap)) {
       const el = els[id];
@@ -1164,7 +1293,7 @@
         sendPing();
         requestWakeLock();
         refreshHud();
-      } else if (!state.connected && !state.connecting && state.token && els.connect.hidden) {
+      } else if (!state.connected && !state.connecting && (state.token || state.deviceToken) && els.connect.hidden) {
         state.retryDelay = 1000;
         retryNow();
       }
@@ -1187,7 +1316,9 @@
     setInterval(refreshHud, 500);
     readTokenFromUrl();
     loadStoredToken();
-    if (state.token) {
+    loadStoredDevice();
+    applyTrustUi();
+    if (state.token || state.deviceToken) {
       attemptConnect();
     } else {
       showConnect('', '');

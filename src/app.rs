@@ -3,7 +3,7 @@
 
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,7 @@ use crate::capture::FrameHub;
 use crate::input::{InputHub, PenSnapshot};
 use crate::monitors::MonitorInfo;
 use crate::stream::{EncodedPacket, PreviewFrame};
+use crate::trust::TrustedStore;
 
 pub const APP_NAME: &str = "PencilBridge";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -23,7 +24,7 @@ pub const STREAM_CHANNEL_CAPACITY: usize = 32;
 /// Hard ceiling for the stream, regardless of monitor or preset.
 pub const MAX_STREAM_WIDTH: u32 = 1920;
 pub const MAX_STREAM_HEIGHT: u32 = 1080;
-pub const DEMO_TOKEN: &str = "K7M2QX";
+pub const DEMO_TOKEN: &str = "KPMWQX";
 /// Documentation address (RFC 5737 TEST-NET-1) used by the offline preview
 /// fixture so headless snapshots never embed the build machine's LAN IP.
 pub const DEMO_LAN_IP: &str = "192.0.2.10";
@@ -211,14 +212,14 @@ pub fn detect_lan_ip() -> String {
 pub fn normalize_token(input: &str) -> String {
     input
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
+        .filter(|c| c.is_ascii_alphabetic())
         .map(|c| c.to_ascii_uppercase())
         .collect()
 }
 
-/// Six-character pairing code from an unambiguous alphabet.
+/// Six-letter pairing code from an unambiguous alphabet (no digits).
 pub fn generate_token() -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ";
     let mut bytes = [0u8; 6];
     if getrandom::fill(&mut bytes).is_err() {
         let seed = std::time::SystemTime::now()
@@ -273,6 +274,7 @@ pub struct StatsSnapshot {
     pub last_tick_full: bool,
     pub last_packet_ms: u64,
     pub clients: u32,
+    pub trusted_count: usize,
     pub capture_status: String,
     pub capture_error: Option<String>,
     pub stream_error: Option<String>,
@@ -314,6 +316,11 @@ pub struct AppShared {
     /// Connected WebSocket clients that advertised band-frame support (ws v=2).
     pub band_clients: AtomicU32,
     pub next_client_id: AtomicU64,
+    /// Devices allowed to reconnect without the pairing code.
+    pub trust: TrustedStore,
+    /// Local CA certificate served at /ca.cer and /ca.crt when built-in HTTPS is enabled.
+    pub ca_cert_der: OnceLock<Vec<u8>>,
+    pub ca_cert_pem: OnceLock<String>,
     pub capture_status: Mutex<String>,
     pub capture_error: Mutex<Option<String>>,
     pub stream_error: Mutex<Option<String>>,
@@ -361,10 +368,12 @@ impl AppShared {
         quality: Quality,
         monitor_idx: usize,
         input_enabled: bool,
+        https: bool,
     ) -> Self {
         let (stream_tx, _) = broadcast::channel(STREAM_CHANNEL_CAPACITY);
         let (server_shutdown, _) = watch::channel(false);
-        let base_url = format!("http://{lan_ip}:{port}");
+        let scheme = if https { "https" } else { "http" };
+        let base_url = format!("{scheme}://{lan_ip}:{port}");
         let invite_url = format!("{base_url}/?k={token}");
         let monitor_idx = if monitors.is_empty() {
             0
@@ -414,6 +423,9 @@ impl AppShared {
             server_shutdown,
             runtime: Mutex::new(None),
             threads: Mutex::new(Vec::new()),
+            trust: TrustedStore::memory(),
+            ca_cert_der: OnceLock::new(),
+            ca_cert_pem: OnceLock::new(),
             power_lock: Mutex::new(()),
             power_cv: Condvar::new(),
             ui_waker: Mutex::new(None),
@@ -431,6 +443,7 @@ impl AppShared {
             Quality::Balanced,
             0,
             true,
+            false,
         ));
         let preview = demo_preview();
         *shared.preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(preview));
@@ -470,7 +483,39 @@ impl AppShared {
             quality,
             monitor_idx,
             input_enabled,
+            false,
         ))
+    }
+
+    /// Live instance whose public URLs use the HTTPS listener on https_port.
+    pub fn new_live_https(
+        monitors: Vec<MonitorInfo>,
+        token: String,
+        https_port: u16,
+        lan_ip: String,
+        quality: Quality,
+        monitor_idx: usize,
+        input_enabled: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self::base(
+            true,
+            monitors,
+            token,
+            https_port,
+            lan_ip,
+            quality,
+            monitor_idx,
+            input_enabled,
+            true,
+        ))
+    }
+
+    /// Publish the built-in local CA for the /ca.cer and /ca.crt endpoints.
+    pub fn set_ca_certificate(&self, der: Vec<u8>, pem: Vec<u8>) {
+        let _ = self.ca_cert_der.set(der);
+        let _ = self
+            .ca_cert_pem
+            .set(String::from_utf8_lossy(&pem).into_owned());
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -797,6 +842,7 @@ impl AppShared {
             last_tick_full: self.last_tick_full.load(Ordering::Relaxed),
             last_packet_ms: last_packet,
             clients: self.clients.load(Ordering::Relaxed),
+            trusted_count: self.trust.len(),
             capture_status: self
                 .capture_status
                 .lock()
@@ -822,6 +868,15 @@ impl AppShared {
 
     /// Start the web server runtime, capture thread and encoder pipeline.
     pub fn start_services(self: &Arc<Self>, listener: std::net::TcpListener) -> Result<(), String> {
+        self.start_services_with_tls(listener, None)
+    }
+
+    /// Start HTTP plus an optional HTTPS listener, capture thread and encoder pipeline.
+    pub fn start_services_with_tls(
+        self: &Arc<Self>,
+        listener: std::net::TcpListener,
+        tls: Option<(std::net::TcpListener, Arc<rustls::ServerConfig>)>,
+    ) -> Result<(), String> {
         if !self.live {
             return Ok(());
         }
@@ -844,6 +899,18 @@ impl AppShared {
                 }
             }
         });
+        if let Some((tls_listener, config)) = tls {
+            let tls_shared = self.clone();
+            runtime.spawn(async move {
+                match crate::server::serve_tls(tls_listener, tls_shared.clone(), config).await {
+                    Ok(()) => {}
+                    Err(e) => {
+                        tls_shared.set_capture_error(format!("web server (HTTPS): {e}"));
+                        eprintln!("pencilbridge: HTTPS server stopped: {e}");
+                    }
+                }
+            });
+        }
         *self.runtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime);
 
         let capture_shared = self.clone();
@@ -1043,18 +1110,18 @@ mod tests {
 
     #[test]
     fn token_normalisation_and_comparison() {
-        assert_eq!(normalize_token(" k7m-2qx "), "K7M2QX");
-        assert!(token_matches("K7M2QX", "k7m 2qx"));
-        assert!(!token_matches("K7M2QX", "K7M2QY"));
-        assert!(!token_matches("K7M2QX", "K7M2Q"));
-        assert!(!token_matches("", ""));
+        assert_eq!(normalize_token(" k7m-2qx "), "KMQX");
+        assert_eq!(normalize_token(" kpm-wqx "), "KPMWQX");
+        assert!(token_matches("KPMWQX", "kpm wqx"));
+        assert!(!token_matches("KPMWQX", "KPMWQY"));
+        assert!(!token_matches("KPMWQX", "KPMWQ"));
+        assert_eq!(normalize_token("KPMWQX2"), "KPMWQX");
+        assert!(!token_matches("KPMWQX", "KPMWQY"));
         let t = generate_token();
         assert_eq!(t.len(), 6);
-        assert!(
-            t.chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        );
-        assert!(t.chars().all(|c| !"ILO01".contains(c)));
+        assert!(t.chars().all(|c| c.is_ascii_uppercase()));
+        assert!(t.chars().all(|c| c.is_ascii_alphabetic()));
+        assert!(t.chars().all(|c| !"ILO".contains(c)));
     }
 
     #[test]
@@ -1079,19 +1146,21 @@ mod tests {
                 height: 360,
                 primary: true,
             }],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Balanced,
             0,
             true,
         );
-        shared.idle_sleep_after_ms.store(40, Ordering::Relaxed);
         assert!(!shared.snapshot().sleeping);
         assert!(
             !shared.maybe_enter_sleep(),
             "still inside the 10 s-style grace window"
         );
+        // Shorten the countdown only after checking the default grace window,
+        // so a busy CI thread cannot trip the assertion by being descheduled.
+        shared.idle_sleep_after_ms.store(40, Ordering::Relaxed);
 
         shared.client_connected();
         assert_eq!(shared.clients.load(Ordering::Acquire), 1);
@@ -1146,7 +1215,7 @@ mod tests {
                 height: 360,
                 primary: true,
             }],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Balanced,

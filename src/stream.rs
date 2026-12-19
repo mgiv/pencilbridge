@@ -1192,7 +1192,7 @@ mod tests {
         let (w, h) = (512u32, 256u32); // native at Balanced: 512x256, 4x2 tiles of 128
         let shared = AppShared::new_live(
             vec![test_monitor(w, h)],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Balanced,
@@ -1301,7 +1301,7 @@ mod tests {
         let (w, h) = (1920u32, 1080u32);
         let shared = AppShared::new_live(
             vec![test_monitor(w, h)],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Saver, // 1024x576 cap -> exercises the downscale path
@@ -1342,7 +1342,7 @@ mod tests {
         let (w, h) = (256u32, 128u32);
         let shared = AppShared::new_live(
             vec![test_monitor(w, h)],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Saver,
@@ -1391,7 +1391,7 @@ mod tests {
         let (w, h) = (128u32, 64u32);
         let shared = AppShared::new_live(
             vec![test_monitor(w, h)],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Saver,
@@ -1445,7 +1445,7 @@ mod tests {
         let (w, h) = (128u32, 64u32);
         let shared = AppShared::new_live(
             vec![test_monitor(w, h)],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Saver,
@@ -1536,7 +1536,7 @@ mod tests {
     fn band_frames_require_every_client_to_opt_in() {
         let shared = AppShared::new_live(
             vec![test_monitor(1920, 1080)],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Crisp,
@@ -1576,7 +1576,7 @@ mod tests {
         let (w, h) = (1024u32, 576u32);
         let shared = AppShared::new_live(
             vec![test_monitor(w, h)],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Saver, // native 1024x576, tall enough for four bands

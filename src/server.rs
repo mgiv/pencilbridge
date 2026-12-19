@@ -17,7 +17,9 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::app::{APP_NAME, APP_VERSION, AppShared, token_matches};
 use crate::input::{MouseButton, PointerAction, PointerKind};
-use crate::protocol::{ClientMessage, hello_json, pong_json};
+use crate::protocol::{
+    ClientMessage, hello_json, pong_json, trust_error_json, trusted_json, untrusted_json,
+};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
@@ -133,14 +135,71 @@ async fn health(State(shared): State<Arc<AppShared>>) -> Json<serde_json::Value>
     }))
 }
 
+async fn ca_cer(State(shared): State<Arc<AppShared>>) -> Response {
+    let Some(der) = shared.ca_cert_der.get() else {
+        return (
+            StatusCode::NOT_FOUND,
+            "Local PencilBridge CA is not enabled (start with PENCILBRIDGE_HTTPS=1).",
+        )
+            .into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-x509-ca-cert"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"pencilbridge-ca.cer\"",
+            ),
+            (header::CACHE_CONTROL, NO_STORE),
+        ],
+        der.clone(),
+    )
+        .into_response()
+}
+
+async fn ca_crt(State(shared): State<Arc<AppShared>>) -> Response {
+    let Some(pem) = shared.ca_cert_pem.get() else {
+        return (
+            StatusCode::NOT_FOUND,
+            "Local PencilBridge CA is not enabled (start with PENCILBRIDGE_HTTPS=1).",
+        )
+            .into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-x509-ca-cert"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"pencilbridge-ca.crt\"",
+            ),
+            (header::CACHE_CONTROL, NO_STORE),
+        ],
+        pem.clone().into_bytes(),
+    )
+        .into_response()
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(shared): State<Arc<AppShared>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let supplied = query.get("k").map(String::as_str).unwrap_or("");
-    if !token_matches(&shared.token, supplied) {
-        return (StatusCode::UNAUTHORIZED, "Pairing code required").into_response();
+    // A remembered device token (?d=...) replaces the pairing code. If it was
+    // revoked or invalid, fall back to checking ?k= when supplied.
+    let trusted_id = query
+        .get("d")
+        .map(String::as_str)
+        .and_then(|token| shared.trust.authenticate(token))
+        .map(|device| device.id);
+    if trusted_id.is_none() {
+        let supplied = query.get("k").map(String::as_str).unwrap_or("");
+        if !token_matches(&shared.token, supplied) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                "Pairing code or trusted device required",
+            )
+                .into_response();
+        }
     }
     // The updated PWA connects with &v=2 and understands band full-frames;
     // cached older clients omit it and keep receiving single-JPEG Full frames.
@@ -148,7 +207,7 @@ async fn ws_handler(
         .get("v")
         .and_then(|v| v.parse::<u32>().ok())
         .is_some_and(|v| v >= 2);
-    ws.on_upgrade(move |socket| handle_socket(socket, shared, band_ok))
+    ws.on_upgrade(move |socket| handle_socket(socket, shared, band_ok, trusted_id))
 }
 
 /// Decrements the client count and releases any mouse button this client held.
@@ -178,7 +237,12 @@ impl Drop for ClientGuard {
     }
 }
 
-async fn handle_socket(socket: WebSocket, shared: Arc<AppShared>, band_ok: bool) {
+async fn handle_socket(
+    socket: WebSocket,
+    shared: Arc<AppShared>,
+    band_ok: bool,
+    mut trusted_id: Option<String>,
+) {
     let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
     // Subscribe before registering the client so a wake-up frame produced by
     // the capture/encoder threads cannot slip past this receiver.
@@ -261,6 +325,52 @@ async fn handle_socket(socket: WebSocket, shared: Arc<AppShared>, band_ok: bool)
                                     break;
                                 }
                             }
+                            Ok(ClientMessage::Trust { name }) => {
+                                if let Some(old_id) = trusted_id.take() {
+                                    let _ = shared.trust.revoke_id(&old_id);
+                                }
+                                let reply = match shared
+                                    .trust
+                                    .issue(name.as_deref().unwrap_or(""))
+                                {
+                                    Ok(issued) => {
+                                        trusted_id = Some(issued.id.clone());
+                                        trusted_json(&issued.id, &issued.token, &issued.name)
+                                    }
+                                    Err(e) => {
+                                        eprintln!("pencilbridge: could not trust device: {e}");
+                                        trust_error_json(&e)
+                                    }
+                                };
+                                shared.wake_ui();
+                                if sender.send(Message::Text(reply.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(ClientMessage::Untrust { token }) => {
+                                let token = token.filter(|t| !t.is_empty());
+                                let result = match token.as_deref() {
+                                    Some(tok) => {
+                                        trusted_id = None;
+                                        shared.trust.revoke_token(tok)
+                                    }
+                                    None => match trusted_id.take() {
+                                        Some(id) => shared.trust.revoke_id(&id),
+                                        None => Ok(false),
+                                    },
+                                };
+                                let reply = match result {
+                                    Ok(revoked) => untrusted_json(revoked),
+                                    Err(e) => {
+                                        eprintln!("pencilbridge: could not forget device: {e}");
+                                        trust_error_json(&e)
+                                    }
+                                };
+                                shared.wake_ui();
+                                if sender.send(Message::Text(reply.into())).await.is_err() {
+                                    break;
+                                }
+                            }
                             Ok(ClientMessage::Pointer {
                                 action, x, y, button, pressure, pointer, ..
                             }) => {
@@ -316,6 +426,8 @@ pub fn router(shared: Arc<AppShared>) -> Router {
         .route("/icon-32.png", get(icon_32))
         .route("/favicon.ico", get(favicon))
         .route("/health", get(health))
+        .route("/ca.cer", get(ca_cer))
+        .route("/ca.crt", get(ca_crt))
         .route("/ws", get(ws_handler))
         .with_state(shared)
 }
@@ -340,12 +452,36 @@ pub async fn serve(listener: std::net::TcpListener, shared: Arc<AppShared>) -> s
         .await
 }
 
+/// Run the HTTPS server (same router) until AppShared::shutdown is requested.
+pub async fn serve_tls(
+    listener: std::net::TcpListener,
+    shared: Arc<AppShared>,
+    config: Arc<rustls::ServerConfig>,
+) -> std::io::Result<()> {
+    let listener = crate::tls::TlsListener::new(listener, config)?;
+    let mut shutdown = shared.server_shutdown.subscribe();
+    let app = router(shared);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            if *shutdown.borrow() {
+                return;
+            }
+            while shutdown.changed().await.is_ok() {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::Quality;
     use crate::monitors::MonitorInfo;
     use std::time::Instant;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
     #[tokio::test]
@@ -360,7 +496,7 @@ mod tests {
                 height: 180,
                 primary: true,
             }],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Balanced,
@@ -383,7 +519,7 @@ mod tests {
         );
         assert_eq!(shared.clients.load(Ordering::Acquire), 0);
 
-        let (mut ws, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?k=TEST12"))
+        let (mut ws, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?k=TESTAB"))
             .await
             .unwrap();
         // Registration happens in the upgraded connection task; wait for it.
@@ -449,7 +585,7 @@ mod tests {
                 height: 180,
                 primary: true,
             }],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Balanced,
@@ -465,7 +601,7 @@ mod tests {
             axum::serve(listener, router(serve_shared)).await.unwrap();
         });
 
-        let (mut ws, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?k=TEST12"))
+        let (mut ws, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?k=TESTAB"))
             .await
             .unwrap();
         let hello = tokio::time::timeout(Duration::from_secs(2), ws.next())
@@ -507,7 +643,7 @@ mod tests {
                 height: 1080,
                 primary: true,
             }],
-            "TEST12".into(),
+            "TESTAB".into(),
             0,
             "127.0.0.1".into(),
             Quality::Balanced,
@@ -522,7 +658,7 @@ mod tests {
         });
 
         let (mut ws, _resp) =
-            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?k=TEST12&v=2"))
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?k=TESTAB&v=2"))
                 .await
                 .unwrap();
         let start = Instant::now();
@@ -564,5 +700,225 @@ mod tests {
         );
         server.abort();
         shared.shutdown();
+    }
+
+    #[tokio::test]
+    async fn trusted_device_reconnects_without_pairing_code_and_can_be_forgotten() {
+        let shared = AppShared::new_live(
+            vec![MonitorInfo {
+                index: 0,
+                device: "TEST".into(),
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 180,
+                primary: true,
+            }],
+            "TESTAB".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Balanced,
+            0,
+            false,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_shared = shared.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router(serve_shared)).await.unwrap();
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?k=TESTAB"))
+            .await
+            .unwrap();
+        let hello = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(hello, WsMessage::Text(_)));
+        ws.send(WsMessage::Text(
+            r#"{"type":"trust","name":"Test iPad"}"#.into(),
+        ))
+        .await
+        .unwrap();
+        let mut token = String::new();
+        for _ in 0..4 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let WsMessage::Text(text) = msg {
+                let value: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                if value["type"] == "trusted" {
+                    assert_eq!(value["name"], "Test iPad");
+                    token = value["token"].as_str().unwrap().to_owned();
+                    break;
+                }
+            }
+        }
+        assert_eq!(token.len(), 64, "trust reply must carry a 64-hex token");
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(shared.trust.len(), 1);
+        ws.close(None).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(_)) = ws.next().await {}
+        })
+        .await;
+
+        // Invalid device tokens and pairing codes are rejected.
+        assert!(
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?d=deadbeef"))
+                .await
+                .is_err()
+        );
+        // A valid trusted device token opens the stream without ?k=.
+        let (mut ws2, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?d={token}&v=2"))
+                .await
+                .unwrap();
+        let hello2 = tokio::time::timeout(Duration::from_secs(2), ws2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(hello2, WsMessage::Text(_)));
+
+        // The tablet can forget its own token; the PC drops the record.
+        ws2.send(WsMessage::Text(
+            serde_json::json!({"type": "untrust", "token": token})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), ws2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match reply {
+            WsMessage::Text(text) => {
+                let value: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                assert_eq!(value["type"], "untrusted");
+                assert_eq!(value["revoked"], true);
+            }
+            other => panic!("expected untrusted text reply, got {other:?}"),
+        }
+        assert!(shared.trust.is_empty());
+        ws2.close(None).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(_)) = ws2.next().await {}
+        })
+        .await;
+
+        assert!(
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?d={token}"))
+                .await
+                .is_err()
+        );
+        // The pairing code still works after forgetting the trusted device.
+        let (mut ws3, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?k=TESTAB"))
+            .await
+            .unwrap();
+        let hello3 = tokio::time::timeout(Duration::from_secs(2), ws3.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(hello3, WsMessage::Text(_)));
+        ws3.close(None).await.unwrap();
+        server.abort();
+        shared.shutdown();
+    }
+
+    async fn https_get(
+        connector: &tokio_rustls::TlsConnector,
+        addr: std::net::SocketAddr,
+        path: &str,
+    ) -> String {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost".to_owned()).unwrap();
+        let mut tls = connector.connect(name, tcp).await.unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1
+Host: localhost
+Connection: close
+
+"
+        );
+        tls.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        tls.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn https_listener_serves_health_and_local_ca() {
+        let shared = AppShared::new_live_https(
+            vec![MonitorInfo {
+                index: 0,
+                device: "TEST".into(),
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 180,
+                primary: true,
+            }],
+            "TESTAB".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Balanced,
+            0,
+            false,
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "pencilbridge-tls-server-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let local =
+            crate::tls::local_certificate(&dir, &["127.0.0.1".to_owned(), "localhost".to_owned()])
+                .unwrap();
+        let ca_der = local.ca_der.clone();
+        shared.set_ca_certificate(local.ca_der.clone(), local.ca_pem.clone());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_shared = shared.clone();
+        let server = tokio::spawn(async move {
+            serve_tls(listener, serve_shared, local.config)
+                .await
+                .unwrap();
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(ca_der))
+            .unwrap();
+        let client_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+
+        let health = https_get(&connector, addr, "/health").await;
+        assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+        assert!(health.contains("\"ok\":true"), "{health}");
+        let ca = https_get(&connector, addr, "/ca.cer").await;
+        assert!(ca.starts_with("HTTP/1.1 200"), "{ca}");
+        assert!(ca.contains("application/x-x509-ca-cert"), "{ca}");
+        let pem = https_get(&connector, addr, "/ca.crt").await;
+        assert!(pem.starts_with("HTTP/1.1 200"), "{pem}");
+        assert!(pem.contains("BEGIN CERTIFICATE"), "{pem}");
+
+        server.abort();
+        shared.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
