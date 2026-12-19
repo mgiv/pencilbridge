@@ -499,7 +499,16 @@ fn preview_card(s: &UiState, p: &Palette) -> El {
                 .fill(p.well)
                 .border(1.0, p.line)
                 .clip_rounded(16.0)
-                .pixels_fit(&s.preview, SurfaceFit::Fit),
+                .pixels_fit(&s.preview, SurfaceFit::Fit)
+                // Report the mirror's laid-out width in device pixels so the
+                // preview worker renders it 1:1 instead of upscaling a small
+                // thumbnail. Fires on window resize and DPI changes.
+                .on_layout_tx(|s: &mut UiState, [_, _, w, _], tx| {
+                    let px = w * tx.scale();
+                    if px.is_finite() && px >= 1.0 {
+                        s.shared.set_preview_target_width(px.round() as u32);
+                    }
+                }),
         )
         .child(preview_footer(s, p))
 }
@@ -1614,5 +1623,40 @@ mod tests {
         // Demo snapshots keep their fixed fps by design; use the live=false path
         // only for layout here, so assert the view still renders cleanly.
         assert!(rt.presented("mirror").is_some());
+    }
+
+    #[test]
+    fn preview_target_width_tracks_mirror_device_pixels() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        let (rect, _) = rt.presented("mirror").expect("mirror is presented");
+        let expected = ((rect[2] * 1.0).round() as u32) & !1;
+        assert!(
+            (rect[2] - 770.0).abs() <= 1.0,
+            "default window mirror should be ~770 points wide, got {rect:?}"
+        );
+        assert_eq!(rt.state.shared.preview_target_width(), expected);
+
+        let shared = AppShared::new_demo(monitors());
+        let mut hidpi = Runtime::new(
+            UiState::new(shared),
+            view,
+            (1180.0, 780.0),
+            Env::new(true, 1.5),
+        );
+        hidpi.poll = Some(poll);
+        hidpi.frame(0.0);
+        hidpi.frame(0.0);
+        let (rect, _) = hidpi.presented("mirror").expect("hi-dpi mirror presented");
+        let expected = ((rect[2] * 1.5).round() as u32) & !1;
+        assert_eq!(hidpi.state.shared.preview_target_width(), expected);
+        assert_eq!(expected, 1154);
+
+        // Resizing the window with otherwise unchanged app state must still
+        // update the reported mirror width.
+        hidpi.set_viewport((1280.0, 780.0), 1.0);
+        hidpi.frame(0.0);
+        hidpi.frame(0.0);
+        assert_eq!(hidpi.state.shared.preview_target_width(), 870);
     }
 }

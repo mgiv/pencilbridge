@@ -12,8 +12,8 @@
 //!   release the stream working set immediately and sleep frees the rest.
 
 use std::cell::RefCell;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -29,8 +29,11 @@ use crate::scheduler::{
     FoveatedScheduler, FramePlan, PenFocus, PlanContext, PlannedTile, Tile, TileGrid,
 };
 
-/// Width of the desktop mirror preview (pixels).
-pub const PREVIEW_WIDTH: u32 = 512;
+/// Fallback width of the desktop mirror preview (pixels) until the Rune
+/// window reports the mirror's actual presented physical width.
+pub const PREVIEW_WIDTH: u32 = 1024;
+/// Narrowest preview generated even for a very small window.
+pub const MIN_PREVIEW_WIDTH: u32 = 320;
 /// Minimum time between preview updates pushed to the desktop UI (~5 Hz).
 pub const PREVIEW_INTERVAL_MS: u64 = 200;
 /// Upper bound on parallel tile-encoding workers (plus the pipeline thread).
@@ -116,11 +119,12 @@ fn stream_resize_options() -> ResizeOptions {
 }
 
 fn preview_resize_options() -> ResizeOptions {
-    // The small desktop mirror does not need Lanczos: bilinear interpolation is
-    // several times cheaper and visually fine at 512 px wide.
+    // The preview is generated at the mirror's device-pixel size, so a proper
+    // convolution downscale keeps text and ink crisp instead of the aliased
+    // fixed 2x2 interpolation kernel (`Interpolation(Bilinear)`).
     ResizeOptions::new()
         .use_alpha(false)
-        .resize_alg(ResizeAlg::Interpolation(FilterType::Bilinear))
+        .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
 }
 
 /// Resize tightly packed BGRA pixels into a fresh Vec.
@@ -421,25 +425,28 @@ fn copy_tile_into(dst: &mut [u8], src: &[u8], stride_px: u32, tile: &Tile) {
     }
 }
 
-fn preview_dims(sw: u32, sh: u32) -> (u32, u32) {
-    if sw > PREVIEW_WIDTH {
-        let scale = PREVIEW_WIDTH as f32 / sw as f32;
+fn preview_dims(sw: u32, sh: u32, target_w: u32) -> (u32, u32) {
+    let target = (target_w.max(2)) & !1;
+    if sw > target {
+        let scale = target as f32 / sw as f32;
         let h = ((sh as f32 * scale).round() as u32).max(2) & !1;
-        (PREVIEW_WIDTH.max(2), h.max(2))
+        (target, h.max(2))
     } else {
         ((sw & !1).max(2), (sh & !1).max(2))
     }
 }
 
-/// Build a downscaled RGBA preview in a reusable buffer.
+/// Build a downscaled RGBA preview in a reusable buffer at the mirror's
+/// physical width.
 fn make_preview(
     resizer: &mut Resizer,
     src_w: u32,
     src_h: u32,
     src: &[u8],
+    target_w: u32,
     rgba: &mut Vec<u8>,
 ) -> Result<(u32, u32), String> {
-    let (pw, ph) = preview_dims(src_w, src_h);
+    let (pw, ph) = preview_dims(src_w, src_h, target_w);
     resize_into_bgra(
         resizer,
         src_w,
@@ -459,37 +466,160 @@ fn make_preview(
     Ok((pw, ph))
 }
 
-/// Publish the latest generated preview at most once per PREVIEW_INTERVAL_MS.
-/// The RGBA buffer is copied only when a preview is actually pushed to the UI.
-fn publish_preview_if_due(
-    shared: &AppShared,
-    seq: u64,
-    dims: (u32, u32),
-    rgba: &[u8],
-    dirty: &mut bool,
-    last_publish: &mut Option<Instant>,
-) {
-    if !*dirty {
-        return;
+enum PreviewCommand {
+    Frame {
+        frame: Arc<RawFrame>,
+        target_width: u32,
+    },
+    Release,
+}
+
+#[derive(Default)]
+struct PreviewPending {
+    command: Option<PreviewCommand>,
+    stop: bool,
+}
+
+struct PreviewShared {
+    pending: Mutex<PreviewPending>,
+    cv: Condvar,
+}
+
+/// Dedicated worker that resizes and publishes the desktop mirror preview.
+/// The stream pipeline only hands it the latest due raw frame (a cheap Arc
+/// clone); the multi-millisecond Lanczos3 downscale to device resolution runs
+/// here so a sharp preview never stalls pen packets on the hot path.
+struct PreviewWorker {
+    shared: Arc<AppShared>,
+    state: Arc<PreviewShared>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PreviewWorker {
+    fn spawn(shared: Arc<AppShared>) -> Self {
+        let state = Arc::new(PreviewShared {
+            pending: Mutex::new(PreviewPending::default()),
+            cv: Condvar::new(),
+        });
+        let worker_shared = shared.clone();
+        let worker_state = state.clone();
+        let handle = std::thread::Builder::new()
+            .name("pb-preview".into())
+            .spawn(move || run_preview_worker(worker_shared, worker_state))
+            .ok();
+        Self {
+            shared,
+            state,
+            handle,
+        }
     }
-    let now = Instant::now();
-    let due = last_publish
-        .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(PREVIEW_INTERVAL_MS));
-    if !due {
-        return;
+
+    /// Queue a frame as the latest preview candidate (overwriting any older
+    /// pending candidate). Returns false if the worker thread was not started.
+    fn request(&self, frame: Arc<RawFrame>) -> bool {
+        if self.handle.is_none() {
+            return false;
+        }
+        let target_width = self.shared.preview_target_width();
+        {
+            let mut pending = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.command = Some(PreviewCommand::Frame {
+                frame,
+                target_width,
+            });
+        }
+        self.state.cv.notify_one();
+        true
     }
-    *last_publish = Some(now);
-    *dirty = false;
-    if rgba.is_empty() || dims.0 == 0 || dims.1 == 0 {
-        return;
+
+    /// Drop the worker's resizer and preview buffer (idle sleep / shutdown).
+    fn release(&self) {
+        if self.handle.is_none() {
+            return;
+        }
+        {
+            let mut pending = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.command = Some(PreviewCommand::Release);
+        }
+        self.state.cv.notify_one();
     }
-    let preview = PreviewFrame {
-        seq,
-        width: dims.0,
-        height: dims.1,
-        rgba: rgba.to_vec(),
-    };
-    *shared.preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(preview));
+}
+
+impl Drop for PreviewWorker {
+    fn drop(&mut self) {
+        {
+            let mut pending = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.stop = true;
+            pending.command = None;
+        }
+        self.state.cv.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_preview_worker(shared: Arc<AppShared>, state: Arc<PreviewShared>) {
+    let mut resizer: Option<Resizer> = None;
+    let mut rgba: Vec<u8> = Vec::new();
+    let mut seq: u64 = 0;
+    loop {
+        let command = {
+            let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if pending.stop {
+                    return;
+                }
+                if let Some(command) = pending.command.take() {
+                    break command;
+                }
+                pending = state.cv.wait(pending).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        match command {
+            PreviewCommand::Release => {
+                resizer = None;
+                rgba = Vec::new();
+            }
+            PreviewCommand::Frame {
+                frame,
+                target_width,
+            } => {
+                if !shared.is_ui_visible() || shared.is_sleeping() {
+                    continue;
+                }
+                if resizer.is_none() {
+                    resizer = Some(Resizer::new());
+                }
+                seq = seq.wrapping_add(1).max(1);
+                match make_preview(
+                    resizer.as_mut().expect("preview resizer"),
+                    frame.width,
+                    frame.height,
+                    frame.pixels(),
+                    target_width,
+                    &mut rgba,
+                ) {
+                    Ok((width, height)) => {
+                        // The window may have hidden or gone to idle sleep
+                        // while the resize ran; never publish stale work then.
+                        if !shared.is_ui_visible() || shared.is_sleeping() {
+                            continue;
+                        }
+                        let preview = PreviewFrame {
+                            seq,
+                            width,
+                            height,
+                            rgba: rgba.clone(),
+                        };
+                        *shared.preview.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Arc::new(preview));
+                    }
+                    Err(e) => shared.set_stream_error(Some(format!("Preview failed: {e}"))),
+                }
+            }
+        }
+    }
 }
 
 fn next_seq(seq: &mut u32) -> u32 {
@@ -562,14 +692,12 @@ impl TilePool {
 
 /// Encoder thread entry point.
 pub fn run_pipeline(shared: Arc<AppShared>) {
+    let preview = PreviewWorker::spawn(shared.clone());
     let mut stream_resizer: Option<Resizer> = None;
-    let mut preview_resizer: Option<Resizer> = None;
-    let mut preview_buf: Vec<u8> = Vec::new();
-    let mut preview_dims_cur: (u32, u32) = (0, 0);
-    let mut preview_dirty = false;
-    let mut preview_seq: u64 = 0;
-    let mut last_preview_publish: Option<Instant> = None;
+    // Latest raw frame waiting for the preview worker's next 5 Hz slot. Only
+    // an Arc clone is kept here; resizing and publishing happen off-thread.
     let mut pending_preview: Option<Arc<RawFrame>> = None;
+    let mut last_preview_request: Option<Instant> = None;
 
     let mut tile_pool: Option<TilePool> = None;
     let mut last_capture_seq: u64 = 0;
@@ -595,11 +723,8 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
             // Idle sleep: drop every heavy buffer and block until a client
             // connects again. Waking starts clean, so the first frame is full.
             stream_resizer = None;
-            preview_resizer = None;
-            preview_buf = Vec::new();
-            preview_dims_cur = (0, 0);
-            preview_dirty = false;
             pending_preview = None;
+            preview.release();
             tile_pool = None;
             grid = None;
             work_buf = Vec::new();
@@ -621,56 +746,31 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
                 break;
             }
             last_capture_seq = 0;
-            last_preview_publish = None;
+            last_preview_request = None;
             continue;
         }
-        // Desktop mirror preview: generated off the stream hot path, only
-        // when its 5 Hz slot is due and the window is visible. The frame's
-        // stream packets have already been queued by the time we get here.
+        // Hand the newest frame to the dedicated preview worker once the
+        // 5 Hz slot is due. The worker resizes/publishes on its own thread so
+        // a sharp device-resolution preview never stalls stream encoding.
         if let Some(preview_raw) = pending_preview.take() {
             if shared.is_ui_visible() {
-                if preview_resizer.is_none() {
-                    preview_resizer = Some(Resizer::new());
-                }
-                preview_seq = preview_seq.wrapping_add(1).max(1);
-                match make_preview(
-                    preview_resizer.as_mut().expect("preview resizer"),
-                    preview_raw.width,
-                    preview_raw.height,
-                    preview_raw.pixels(),
-                    &mut preview_buf,
-                ) {
-                    Ok(dims) => {
-                        preview_dims_cur = dims;
-                        preview_dirty = true;
-                        publish_preview_if_due(
-                            &shared,
-                            preview_seq,
-                            preview_dims_cur,
-                            &preview_buf,
-                            &mut preview_dirty,
-                            &mut last_preview_publish,
-                        );
+                let due = last_preview_request
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(PREVIEW_INTERVAL_MS));
+                if due {
+                    last_preview_request = Some(Instant::now());
+                    if !preview.request(preview_raw) {
+                        // Thread creation failed: skip previews rather than
+                        // blocking the live stream path.
+                        last_preview_request = None;
                     }
-                    Err(e) => shared.set_stream_error(Some(format!("Preview failed: {e}"))),
+                } else {
+                    pending_preview = Some(preview_raw);
                 }
-            } else {
-                preview_dirty = false;
             }
         }
-        if preview_dirty {
-            publish_preview_if_due(
-                &shared,
-                preview_seq,
-                preview_dims_cur,
-                &preview_buf,
-                &mut preview_dirty,
-                &mut last_preview_publish,
-            );
-        }
         stats.flush_if_due(&shared);
-        let timeout = if preview_dirty {
-            let remaining = last_preview_publish
+        let timeout = if shared.is_ui_visible() && pending_preview.is_some() {
+            let remaining = last_preview_request
                 .map(|t| Duration::from_millis(PREVIEW_INTERVAL_MS).saturating_sub(t.elapsed()))
                 .unwrap_or(Duration::ZERO);
             remaining.clamp(Duration::from_millis(1), Duration::from_millis(250))
@@ -693,17 +793,13 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
             }
         };
 
-        // Queue the desktop mirror preview only when its throttled slot is due
-        // and the window is visible. The downscale itself runs at the top of
-        // the next loop turn, after this frame's stream packets are queued, so
-        // an open PC window never adds preview latency to live pen updates.
-        if shared.is_ui_visible()
-            && last_preview_publish
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(PREVIEW_INTERVAL_MS))
-        {
+        // Remember the newest captured frame for the desktop mirror preview;
+        // the top of the next loop turn hands it to the worker when due. This
+        // is only an Arc clone — never resize or publish on this thread.
+        if shared.is_ui_visible() {
             pending_preview = Some(raw.clone());
         } else {
-            preview_dirty = false;
+            pending_preview = None;
         }
 
         // Stream clients: without subscribers there is nothing to encode or
@@ -1920,6 +2016,72 @@ mod tests {
             }
             other => panic!("unexpected packet: {other:?}"),
         }
+
+        shared.shutdown();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn preview_dims_follow_target_device_width_and_source_aspect() {
+        assert_eq!(preview_dims(1920, 1080, 768), (768, 432));
+        assert_eq!(preview_dims(1920, 1080, 1153), (1152, 648));
+        assert_eq!(preview_dims(1440, 900, 768), (768, 480));
+        assert_eq!(preview_dims(1366, 768, 1152), (1152, 648));
+        // Never upscale past the captured monitor's native resolution.
+        assert_eq!(preview_dims(1024, 768, 1536), (1024, 768));
+    }
+
+    #[test]
+    fn preview_downscale_uses_lanczos3_convolution() {
+        assert!(matches!(
+            preview_resize_options().algorithm,
+            ResizeAlg::Convolution(FilterType::Lanczos3)
+        ));
+        assert!(!preview_resize_options().mul_div_alpha);
+    }
+
+    #[test]
+    fn preview_worker_renders_reported_device_width_rgba() {
+        let (w, h) = (640u32, 360u32);
+        let shared = AppShared::new_live(
+            vec![test_monitor(w, h)],
+            "TESTAB".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Saver,
+            0,
+            false,
+        );
+        shared.set_ui_visible(false);
+        shared.set_preview_target_width(320);
+        assert_eq!(shared.preview_target_width(), 320);
+        let pipe_shared = shared.clone();
+        let handle = std::thread::spawn(move || run_pipeline(pipe_shared));
+
+        shared
+            .frames
+            .publish(w, h, solid_bgra(w, h, [10, 20, 30, 255]));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            shared.preview.lock().unwrap().is_none(),
+            "hidden window must skip preview work"
+        );
+
+        shared.set_ui_visible(true);
+        shared
+            .frames
+            .publish(w, h, solid_bgra(w, h, [10, 20, 30, 255]));
+        assert!(
+            wait_until(
+                || shared.preview.lock().unwrap().is_some(),
+                Duration::from_secs(2)
+            ),
+            "visible window should receive a preview from the worker thread"
+        );
+        let preview = shared.preview.lock().unwrap().as_ref().unwrap().clone();
+        assert_eq!((preview.width, preview.height), (320, 180));
+        assert_eq!(preview.rgba.len(), 320 * 180 * 4);
+        assert_eq!(&preview.rgba[0..4], &[30, 20, 10, 255]);
 
         shared.shutdown();
         handle.join().unwrap();

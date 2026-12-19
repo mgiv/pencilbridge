@@ -12,7 +12,7 @@ use tokio::sync::{broadcast, watch};
 use crate::capture::FrameHub;
 use crate::input::{InputHub, PenSnapshot};
 use crate::monitors::MonitorInfo;
-use crate::stream::{EncodedPacket, PreviewFrame};
+use crate::stream::{EncodedPacket, MIN_PREVIEW_WIDTH, PREVIEW_WIDTH, PreviewFrame};
 use crate::trust::TrustedStore;
 
 pub const APP_NAME: &str = "PencilBridge";
@@ -350,6 +350,10 @@ pub struct AppShared {
     /// False while the desktop window is hidden, minimized or in the tray.
     /// The encoder skips mirror previews and capture slows down.
     pub ui_visible: AtomicBool,
+    /// Device-pixel width the Rune window currently shows the mirror at; 0
+    /// until the UI reports its presented rect. Drives preview generation so
+    /// the mirror is rendered 1:1 instead of upscaled from a thumbnail.
+    pub preview_target_width: AtomicU32,
 
     pub shutdown: AtomicBool,
     pub server_shutdown: watch::Sender<bool>,
@@ -493,6 +497,7 @@ impl AppShared {
             ws_ping_interval_ms: AtomicU64::new(WS_PING_INTERVAL_MS),
             ws_stale_after_ms: AtomicU64::new(0),
             ui_visible: AtomicBool::new(true),
+            preview_target_width: AtomicU32::new(0),
             shutdown: AtomicBool::new(false),
             server_shutdown,
             runtime: Mutex::new(None),
@@ -712,6 +717,27 @@ impl AppShared {
         }
         if became_visible {
             self.power_cv.notify_all();
+        }
+    }
+
+    /// Device-pixel width the desktop mirror wants its preview generated at.
+    pub fn preview_target_width(&self) -> u32 {
+        let w = self.preview_target_width.load(Ordering::Acquire);
+        if w == 0 { PREVIEW_WIDTH } else { w }
+    }
+
+    /// Report the mirror's presented physical width in pixels. Odd widths are
+    /// rounded down to keep the RGBA preview dimensions even.
+    pub fn set_preview_target_width(&self, width: u32) {
+        if width == 0 {
+            return;
+        }
+        let w = width.clamp(MIN_PREVIEW_WIDTH, MAX_STREAM_WIDTH) & !1;
+        let prev = self.preview_target_width.swap(w, Ordering::AcqRel);
+        if prev != w {
+            // Force a fresh captured frame so the preview is regenerated at
+            // the new size even when the screen itself is static.
+            self.request_keyframe();
         }
     }
 
@@ -1524,5 +1550,19 @@ mod tests {
         };
         assert!(blocked > 0 && blocked <= 2_000);
         shared.shutdown();
+    }
+
+    #[test]
+    fn preview_target_width_defaults_and_snaps_to_even_bounds() {
+        let shared = AppShared::new_demo(vec![]);
+        assert_eq!(shared.preview_target_width(), PREVIEW_WIDTH);
+        shared.set_preview_target_width(1153);
+        assert_eq!(shared.preview_target_width(), 1152);
+        shared.set_preview_target_width(50);
+        assert_eq!(shared.preview_target_width(), MIN_PREVIEW_WIDTH);
+        shared.set_preview_target_width(99999);
+        assert_eq!(shared.preview_target_width(), MAX_STREAM_WIDTH);
+        shared.set_preview_target_width(0);
+        assert_eq!(shared.preview_target_width(), MAX_STREAM_WIDTH);
     }
 }
