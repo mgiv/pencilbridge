@@ -251,6 +251,10 @@ Header length: **24 bytes**. The client draws each band at
 `(0, y, width, band_h)`; `band_index == 0` marks a new complete frame (it sets
 the canvas size, quality, sequence counters and zoom/pan reset when dimensions
 change). The bands of a frame tile `[0, height)` without gaps or overlap.
+The browser client parses a packet header synchronously, starts its JPEG decode
+immediately, and allows up to four decodes in flight. Decoded bitmaps are
+committed (and closed) strictly in packet arrival order, so bands and tiles can
+decode concurrently without an older packet painting over a newer one.
 
 Malformed packets (unknown type, truncated header, wrong JPEG length, `band_count == 0`,
 `band_index >= band_count`) are ignored by the parser.
@@ -263,6 +267,10 @@ Malformed packets (unknown type, truncated header, wrong JPEG length, `band_coun
   backlog is drained, the server requests a fresh forced keyframe from the
   encoder, ignores non-frame-boundary packets (`is_frame_start == false`), and
   resumes forwarding at the next Full packet or band 0.
+- Every connection has an independent incoming-message reader task and outgoing
+  stream writer task. A congested or slow video send can therefore only delay
+  control replies queued behind it, never pointer input processing; the reader
+  injects each pointer sample immediately and wakes the capture thread.
 
 ## Client → server JSON messages
 
@@ -282,7 +290,10 @@ the server maps them to that monitor's pixel rectangle and to the platform's
 absolute mouse coordinates. `button`, `pressure`, `pointer` and `seq` are
 optional; unknown or malformed JSON is ignored. Any `down` while another button
 is held releases the old button first, and disconnecting a client releases a
-button it owns. `hover` never moves a pointer during an active press.
+button it owns. `hover` never moves a pointer during an active press. After
+handling a pointer message the server immediately wakes the capture thread; while
+pointer samples are fresh (last sample ≤24 ms old) capture uses a 4 ms minimum
+spacing, then backs off to the preset cadence.
 
 Application ping:
 
@@ -349,7 +360,8 @@ The server sends a WebSocket protocol-level **Ping** every 10 s
 (`WS_PING_INTERVAL_MS`) using empty payloads. Browsers answer with Pong
 automatically. Any text/binary/ping/pong/control frame counts as activity; a
 connection silent for 3 ping intervals (at least 30 s) receives a Close and its
-client slot and held input are released. On encrypted connections, control
+client slot and held input are released. Liveness timestamps are updated by the
+reader task; the writer checks the age on each heartbeat tick. On encrypted connections, control
 frames are not encrypted records, but valid decrypted messages refresh the same
 activity timer. A client that vanishes without closing therefore cannot keep the
 PC's capture/encoder pipeline awake.
@@ -365,10 +377,15 @@ side lengths:
 | Balanced | 1440×810 | 88 | 93 / 88 | 4:4:4 |
 | Crisp | 1920×1080 | 92 | 96 / 92 | 4:4:4 |
 
-Complete frames are paced to at most ~33 fps; tile updates keep the 60 fps pen
-cadence (Saver 30 fps tiles). `tile_size` is 128 px. A monitor larger than the
-preset box (including 4K or 1440p displays) is downscaled to fit; a 16:10
-display at 1080p height becomes 1728×1080.
+Complete frames are paced to at most ~33 fps (30 ms minimum interval). Tile
+updates are input-woken: fresh pointer samples (≤24 ms old) use a 4 ms minimum
+capture spacing (~250 fps cap; a 120 Hz Pencil naturally drives ~120 captures/s),
+then capture backs off to the preset idle cadence while background bytes stay
+within the per-preset budget. `tile_size` is 128 px. A monitor larger than the
+preset box (including 4K or 1440p displays) is downscaled to fit with Lanczos3;
+tile updates on downscaled streams resize only the dirty destination tiles from
+source crops, which produces the same pixels as a full-frame resize (covered by
+a unit test). A 16:10 display at 1080p height becomes 1728×1080.
 
 ## Compatibility notes
 

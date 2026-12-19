@@ -207,6 +207,9 @@ impl Listener for TlsListener {
                     continue;
                 }
             };
+            // Small pen/tile packets must go out immediately; without
+            // TCP_NODELAY Nagle + delayed ACK can add tens of ms on Wi-Fi.
+            let _ = stream.set_nodelay(true);
             match tokio::time::timeout(StdDuration::from_secs(10), self.acceptor.accept(stream))
                 .await
             {

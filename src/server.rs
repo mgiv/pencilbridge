@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -15,6 +15,7 @@ use axum::{Json, Router};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{mpsc, watch};
 
 use crate::app::{APP_NAME, APP_VERSION, AppShared, token_matches};
 use crate::crypto::{
@@ -524,47 +525,49 @@ async fn encrypted_handshake(
     ))
 }
 
-async fn send_text(sender: &mut WsSender, transport: &mut Transport, text: String) -> bool {
-    let message = if transport.is_encrypted() {
-        match transport {
-            Transport::Encrypted { out, .. } => match out.seal(text.as_bytes()) {
+/// Outbound half of a connection: plaintext JSON/binary or encrypted records.
+/// The reader half (incoming records) is independent so stream backpressure
+/// can never delay pointer input processing.
+enum Outbound {
+    Plain,
+    Encrypted(RecordCipher),
+}
+
+impl Outbound {
+    async fn send_text(&mut self, sender: &mut WsSender, text: String) -> bool {
+        let message = match self {
+            Self::Plain => Message::Text(text.into()),
+            Self::Encrypted(out) => match out.seal(text.as_bytes()) {
                 Ok(record) => Message::Binary(record.into()),
                 Err(_) => return false,
             },
-            Transport::Plain => unreachable!(),
-        }
-    } else {
-        Message::Text(text.into())
-    };
-    sender.send(message).await.is_ok()
-}
+        };
+        sender.send(message).await.is_ok()
+    }
 
-async fn send_packet(
-    sender: &mut WsSender,
-    transport: &mut Transport,
-    packet: &bytes::Bytes,
-) -> bool {
-    match transport {
-        Transport::Plain => sender.send(Message::Binary(packet.clone())).await.is_ok(),
-        Transport::Encrypted { out, .. } => match out.seal(packet) {
-            Ok(record) => sender.send(Message::Binary(record.into())).await.is_ok(),
-            Err(_) => false,
-        },
+    async fn send_packet(&mut self, sender: &mut WsSender, packet: &bytes::Bytes) -> bool {
+        match self {
+            Self::Plain => sender.send(Message::Binary(packet.clone())).await.is_ok(),
+            Self::Encrypted(out) => match out.seal(packet) {
+                Ok(record) => sender.send(Message::Binary(record.into())).await.is_ok(),
+                Err(_) => false,
+            },
+        }
     }
 }
 
-async fn handle_client_text(
+/// Parse one client JSON control message. Returns an optional reply to send;
+/// pointer samples are injected immediately here and wake capture so the first
+/// stroke frame is produced without waiting for a polling tick.
+fn handle_client_text(
     text: &str,
-    sender: &mut WsSender,
-    transport: &mut Transport,
     shared: &Arc<AppShared>,
     client_id: u64,
     trusted_id: &mut Option<String>,
-) -> bool {
+) -> Option<String> {
     match serde_json::from_str::<ClientMessage>(text) {
         Ok(ClientMessage::Ping { t }) => {
-            let reply = pong_json(t, shared.input.enabled(), shared.now_ms());
-            send_text(sender, transport, reply).await
+            Some(pong_json(t, shared.input.enabled(), shared.now_ms()))
         }
         Ok(ClientMessage::Trust { name }) => {
             if let Some(old_id) = trusted_id.take() {
@@ -581,7 +584,7 @@ async fn handle_client_text(
                 }
             };
             shared.wake_ui();
-            send_text(sender, transport, reply).await
+            Some(reply)
         }
         Ok(ClientMessage::Untrust { token }) => {
             let token = token.filter(|t| !t.is_empty());
@@ -603,7 +606,7 @@ async fn handle_client_text(
                 }
             };
             shared.wake_ui();
-            send_text(sender, transport, reply).await
+            Some(reply)
         }
         Ok(ClientMessage::Pointer {
             action,
@@ -626,24 +629,112 @@ async fn handle_client_text(
                         pressure.unwrap_or(0.0),
                         &monitor,
                     );
+                    // Let the capture thread react to the new pointer sample
+                    // immediately instead of waiting for its next timer tick.
+                    shared.wake_capture();
                 }
             }
-            true
+            None
         }
         Err(_) => {
             // Ignore malformed or unknown JSON messages.
-            true
+            None
+        }
+    }
+}
+
+/// Read side of one authenticated WebSocket. Runs independently from the
+/// stream writer so a slow/congested video send can never block pointer input.
+#[allow(clippy::too_many_arguments)]
+async fn read_client_loop(
+    mut receiver: WsReceiver,
+    shared: Arc<AppShared>,
+    client_id: u64,
+    mut trusted_id: Option<String>,
+    mut in_cipher: Option<RecordCipher>,
+    ctrl_tx: mpsc::Sender<String>,
+    last_seen_ms: Arc<AtomicU64>,
+    mut shutdown: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            incoming = receiver.next() => {
+                let encrypted = in_cipher.is_some();
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if encrypted {
+                            // Plaintext control messages are not accepted once
+                            // the encrypted transport is established.
+                            break;
+                        }
+                        last_seen_ms.store(shared.now_ms(), Ordering::Relaxed);
+                        if let Some(reply) = handle_client_text(
+                            text.as_str(),
+                            &shared,
+                            client_id,
+                            &mut trusted_id,
+                        ) {
+                            if ctrl_tx.send(reply).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if let Some(cipher) = in_cipher.as_mut() {
+                            match cipher.open(&bytes) {
+                                Ok(plain) => {
+                                    last_seen_ms.store(shared.now_ms(), Ordering::Relaxed);
+                                    match std::str::from_utf8(&plain) {
+                                        Ok(text) => {
+                                            if let Some(reply) = handle_client_text(
+                                                text,
+                                                &shared,
+                                                client_id,
+                                                &mut trusted_id,
+                                            ) {
+                                                if ctrl_tx.send(reply).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        } else {
+                            last_seen_ms.store(shared.now_ms(), Ordering::Relaxed);
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {
+                        last_seen_ms.store(shared.now_ms(), Ordering::Relaxed);
+                    }
+                }
+            }
         }
     }
 }
 
 async fn run_connection(
     mut sender: WsSender,
-    mut receiver: WsReceiver,
+    receiver: WsReceiver,
     shared: Arc<AppShared>,
     band_ok: bool,
-    mut trusted_id: Option<String>,
-    mut transport: Transport,
+    trusted_id: Option<String>,
+    transport: Transport,
 ) {
     let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
     // Subscribe before registering the client so a wake-up frame produced by
@@ -651,11 +742,15 @@ async fn run_connection(
     let mut stream_rx = shared.stream_tx.subscribe();
     let encrypted = transport.is_encrypted();
     let _guard = ClientGuard::new(shared.clone(), client_id, band_ok, encrypted);
-    shared.frames.request_keyframe();
+    shared.request_keyframe();
+    let (mut outbound, in_cipher) = match transport {
+        Transport::Plain => (Outbound::Plain, None),
+        Transport::Encrypted { out, inp } => (Outbound::Encrypted(out), Some(inp)),
+    };
 
     let (sw, sh) = shared.stream_dimensions();
     let hello = hello_json(APP_VERSION, sw, sh, shared.current_monitor_idx());
-    if !send_text(&mut sender, &mut transport, hello).await {
+    if !outbound.send_text(&mut sender, hello).await {
         return;
     }
 
@@ -670,18 +765,54 @@ async fn run_connection(
     } else {
         Duration::from_millis(ping_ms.saturating_mul(3)).max(Duration::from_secs(30))
     };
+    let stale_ms = stale_after.as_millis().min(u64::MAX as u128) as u64;
     let mut heartbeat = tokio::time::interval(Duration::from_millis(ping_ms));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await; // the first tick is immediate; skip it
-    let mut last_seen = tokio::time::Instant::now();
+
+    let last_seen_ms = Arc::new(AtomicU64::new(shared.now_ms()));
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<String>(64);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let reader = tokio::spawn(read_client_loop(
+        receiver,
+        shared.clone(),
+        client_id,
+        trusted_id,
+        in_cipher,
+        ctrl_tx,
+        last_seen_ms.clone(),
+        shared.server_shutdown.subscribe(),
+        stop_rx,
+    ));
 
     // Wait for the first Full packet; tile deltas before it are meaningless.
     let mut need_full = true;
     let mut shutdown = shared.server_shutdown.subscribe();
     loop {
         tokio::select! {
+            biased;
+            ctrl = ctrl_rx.recv() => {
+                match ctrl {
+                    Some(text) => {
+                        if !outbound.send_text(&mut sender, text).await {
+                            break;
+                        }
+                    }
+                    None => {
+                        // The reader ended (client closed / protocol violation).
+                        let _ = sender.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    let _ = sender.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             _ = heartbeat.tick() => {
-                if last_seen.elapsed() > stale_after {
+                if shared.now_ms().saturating_sub(last_seen_ms.load(Ordering::Relaxed)) > stale_ms {
                     let _ = sender.send(Message::Close(None)).await;
                     break;
                 }
@@ -700,7 +831,7 @@ async fn run_connection(
                             }
                             need_full = false;
                         }
-                        if !send_packet(&mut sender, &mut transport, &packet.bytes).await {
+                        if !outbound.send_packet(&mut sender, &packet.bytes).await {
                             break;
                         }
                     }
@@ -711,84 +842,15 @@ async fn run_connection(
                         // packets until its frame boundary arrives.
                         need_full = true;
                         while stream_rx.try_recv().is_ok() {}
-                        shared.frames.request_keyframe();
+                        shared.request_keyframe();
                     }
                     Err(RecvError::Closed) => break,
                 }
             }
-            incoming = receiver.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        if transport.is_encrypted() {
-                            // Plaintext control messages are not accepted once
-                            // the encrypted transport is established.
-                            let _ = sender.send(Message::Close(None)).await;
-                            break;
-                        }
-                        last_seen = tokio::time::Instant::now();
-                        if !handle_client_text(
-                            text.as_str(),
-                            &mut sender,
-                            &mut transport,
-                            &shared,
-                            client_id,
-                            &mut trusted_id,
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        let opened = match &mut transport {
-                            Transport::Encrypted { inp, .. } => Some(inp.open(&bytes)),
-                            Transport::Plain => None,
-                        };
-                        match opened {
-                            Some(Ok(plain)) => {
-                                last_seen = tokio::time::Instant::now();
-                                match std::str::from_utf8(&plain) {
-                                    Ok(text) => {
-                                        if !handle_client_text(
-                                            text,
-                                            &mut sender,
-                                            &mut transport,
-                                            &shared,
-                                            client_id,
-                                            &mut trusted_id,
-                                        )
-                                        .await
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Err(_) => {
-                                        let _ = sender.send(Message::Close(None)).await;
-                                        break;
-                                    }
-                                }
-                            }
-                            Some(Err(_)) => {
-                                let _ = sender.send(Message::Close(None)).await;
-                                break;
-                            }
-                            None => last_seen = tokio::time::Instant::now(),
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(Message::Pong(_))) => last_seen = tokio::time::Instant::now(),
-                    Some(Ok(_)) => last_seen = tokio::time::Instant::now(),
-                    Some(Err(_)) => break,
-                }
-            }
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    let _ = sender.send(Message::Close(None)).await;
-                    break;
-                }
-            }
         }
     }
+    let _ = stop_tx.send(true);
+    let _ = reader.await;
 }
 
 pub fn router(shared: Arc<AppShared>) -> Router {
@@ -1319,6 +1381,26 @@ Connection: close
             height: 180,
             primary: true,
         }]
+    }
+
+    #[test]
+    fn client_pointer_message_updates_pen_and_wakes_capture() {
+        // input_enabled=false keeps the real OS mouse sink untouched while the
+        // pen tracker and capture wake still process the pointer message.
+        let shared = encrypted_shared();
+        let before = shared.capture_wake_epoch();
+        let mut trusted_id = None;
+        let reply = handle_client_text(
+            r#"{"type":"pointer","action":"down","x":0.25,"y":0.75,"button":"left","pressure":0.6,"pointer":"pen","seq":1}"#,
+            &shared,
+            7,
+            &mut trusted_id,
+        );
+        assert!(reply.is_none(), "pointer messages have no control reply");
+        assert_eq!(shared.capture_wake_epoch(), before + 1);
+        let pen = shared.input.pen_snapshot();
+        assert!(pen.active, "pen must be marked active immediately");
+        assert!((pen.x - 0.25).abs() < 1e-4 && (pen.y - 0.75).abs() < 1e-4);
     }
 
     fn encrypted_shared() -> Arc<AppShared> {

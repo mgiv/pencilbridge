@@ -144,13 +144,13 @@ impl Quality {
         }
     }
 
-    /// Cadence while the Apple Pencil is active.
+    /// Minimum cadence while the Apple Pencil / pointer is active. Input
+    /// wakes capture immediately, so this only caps how often a rapid sample
+    /// burst can force an encode (~250 fps cap; a 120 Hz Pencil naturally
+    /// drives ~120 captures/s). Complete frames stay capped separately by
+    /// FULL_FRAME_MIN_INTERVAL_MS.
     pub fn active_interval_ms(self) -> u64 {
-        match self {
-            Self::Saver => 33,
-            Self::Balanced => 16,
-            Self::Crisp => 16,
-        }
+        4
     }
 
     pub fn bg_budget_per_sec(self) -> u64 {
@@ -361,6 +361,11 @@ pub struct AppShared {
     /// its first wake-up frame cleared while the pipeline parks.
     power_lock: Mutex<()>,
     power_cv: Condvar,
+    /// Wakes the capture thread immediately when new pointer input arrives or
+    /// a keyframe/state change makes an earlier capture due.
+    capture_wake_epoch: AtomicU64,
+    capture_wake_lock: Mutex<()>,
+    capture_wake_cv: Condvar,
     /// Wakes the Rune event loop when the snapshot changes while sleeping.
     ui_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -501,6 +506,9 @@ impl AppShared {
             ca_cert_pem: OnceLock::new(),
             power_lock: Mutex::new(()),
             power_cv: Condvar::new(),
+            capture_wake_epoch: AtomicU64::new(0),
+            capture_wake_lock: Mutex::new(()),
+            capture_wake_cv: Condvar::new(),
             ui_waker: Mutex::new(None),
         }
     }
@@ -660,7 +668,7 @@ impl AppShared {
         }
         self.monitor_idx.store(idx, Ordering::Relaxed);
         self.input.release_all();
-        self.frames.request_keyframe();
+        self.request_keyframe();
         if let Some(m) = self.monitors.get(idx) {
             *self
                 .capture_status
@@ -676,7 +684,7 @@ impl AppShared {
             return;
         }
         self.quality.store(quality as u8, Ordering::Relaxed);
-        self.frames.request_keyframe();
+        self.request_keyframe();
         self.wake_ui();
     }
 
@@ -698,7 +706,7 @@ impl AppShared {
             let _guard = self.power_lock.lock().unwrap_or_else(|e| e.into_inner());
             let was = self.ui_visible.swap(visible, Ordering::AcqRel);
             if visible && !was {
-                self.frames.request_keyframe();
+                self.request_keyframe();
                 became_visible = true;
             }
         }
@@ -756,6 +764,48 @@ impl AppShared {
         self.live && self.sleeping.load(Ordering::Acquire)
     }
 
+    /// Ask the capture thread to re-evaluate its schedule immediately instead
+    /// of waiting out its current sleep slice (pointer input, keyframe wake,
+    /// visibility/monitor/quality change).
+    pub fn wake_capture(&self) {
+        let _guard = self
+            .capture_wake_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.capture_wake_epoch.fetch_add(1, Ordering::Release);
+        self.capture_wake_cv.notify_all();
+    }
+
+    /// Current capture-wake generation, sampled before waiting.
+    pub fn capture_wake_epoch(&self) -> u64 {
+        self.capture_wake_epoch.load(Ordering::Acquire)
+    }
+
+    /// Block until the capture-wake generation changes or timeout elapses.
+    /// Returns the generation observed on wake (compare with the sampled one).
+    pub fn wait_capture_wake(&self, seen: u64, timeout: Duration) -> u64 {
+        let guard = self
+            .capture_wake_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = self.capture_wake_epoch.load(Ordering::Acquire);
+        if current != seen || timeout.is_zero() {
+            return current;
+        }
+        let _woken = self
+            .capture_wake_cv
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        self.capture_wake_epoch.load(Ordering::Acquire)
+    }
+
+    /// Request a fresh keyframe and wake capture so a parked/sleeping capture
+    /// loop notices immediately.
+    pub fn request_keyframe(&self) {
+        self.frames.request_keyframe();
+        self.wake_capture();
+    }
+
     /// Record a new WebSocket client. Wakes the capture and encoder threads if
     /// they were parked, so the new client gets a fresh full frame right away.
     pub fn client_connected(&self) {
@@ -773,7 +823,7 @@ impl AppShared {
         // Wake both the idle-sleep waiters and a capture thread that parked
         // itself while the window was hidden with no tablet connected.
         self.power_cv.notify_all();
-        self.frames.request_keyframe();
+        self.request_keyframe();
         self.wake_ui();
     }
 
@@ -1056,6 +1106,7 @@ impl AppShared {
         self.input.release_all();
         let _ = self.server_shutdown.send(true);
         self.frames.request_shutdown();
+        self.wake_capture();
         {
             let _guard = self.power_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.power_cv.notify_all();
@@ -1081,6 +1132,7 @@ impl Drop for AppShared {
             self.input.release_all();
             let _ = self.server_shutdown.send(true);
             self.frames.request_shutdown();
+            self.wake_capture();
             self.power_cv.notify_all();
         }
     }
@@ -1251,6 +1303,35 @@ mod tests {
         // Not a flat image.
         let first = &p.rgba[0..4];
         assert!(p.rgba.chunks_exact(4).any(|px| px != first));
+    }
+
+    #[test]
+    fn wake_capture_wakes_a_waiting_thread_and_advances_the_epoch() {
+        let shared = AppShared::new_demo(vec![MonitorInfo {
+            index: 0,
+            device: "TEST".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        }]);
+        let seen = shared.capture_wake_epoch();
+        let waiter_shared = shared.clone();
+        let waiter = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let next = waiter_shared.wait_capture_wake(seen, Duration::from_secs(2));
+            (next != seen, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        shared.wake_capture();
+        let (changed, elapsed) = waiter.join().unwrap();
+        assert!(changed, "wake generation must advance");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "waiter woke late: {elapsed:?}"
+        );
+        assert_ne!(shared.capture_wake_epoch(), seen);
     }
 
     #[test]

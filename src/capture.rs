@@ -189,6 +189,89 @@ impl ChangeMap {
         }
     }
 
+    /// Map dirty tiles from this source grid into a destination grid after a
+    /// width/height scale. Every destination tile overlapped by a dirty source
+    /// tile is marked (conservative: a later per-tile comparison drops false
+    /// positives). Returns false when the grids cannot be mapped (overflow or
+    /// mismatched dimensions/tile size), in which case the caller should treat
+    /// every destination tile as dirty.
+    pub fn remap_scaled_into(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        dst: &mut Self,
+    ) -> bool {
+        let ts = self.tile_size.max(1);
+        if ts != dst.tile_size.max(1)
+            || src_w == 0
+            || src_h == 0
+            || dst_w == 0
+            || dst_h == 0
+            || self.overflow
+        {
+            return false;
+        }
+        let src_cols = src_w.div_ceil(ts) as usize;
+        let src_rows = src_h.div_ceil(ts) as usize;
+        if src_cols > u16::MAX as usize
+            || src_rows > u16::MAX as usize
+            || src_cols != self.cols as usize
+            || src_rows != self.rows as usize
+        {
+            return false;
+        }
+        // A destination map with overflow already means "all dirty".
+        if dst.overflow {
+            return true;
+        }
+        let cols = dst.cols as usize;
+        let rows = dst.rows as usize;
+        if cols == 0 || rows == 0 {
+            return true;
+        }
+        let tile_count = cols.saturating_mul(rows).min(MAX_CHANGE_TILES);
+        let denom_x = src_w as u64 * ts as u64;
+        let denom_y = src_h as u64 * ts as u64;
+        for (word_idx, &word) in self.words.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = word_idx * 64 + bit;
+                let col = idx % src_cols;
+                let row = idx / src_cols;
+                if row >= src_rows {
+                    continue;
+                }
+                let sx0 = (col as u64 * ts as u64).min(src_w as u64);
+                let sx1 = ((col as u64 + 1) * ts as u64).min(src_w as u64);
+                let sy0 = (row as u64 * ts as u64).min(src_h as u64);
+                let sy1 = ((row as u64 + 1) * ts as u64).min(src_h as u64);
+                if sx0 >= sx1 || sy0 >= sy1 {
+                    continue;
+                }
+                let dx0 = (sx0 * dst_w as u64 / denom_x) as usize;
+                let dx1 = (sx1 * dst_w as u64).div_ceil(denom_x) as usize;
+                let dy0 = (sy0 * dst_h as u64 / denom_y) as usize;
+                let dy1 = (sy1 * dst_h as u64).div_ceil(denom_y) as usize;
+                for dy in dy0.min(rows)..dy1.min(rows) {
+                    for dx in dx0.min(cols)..dx1.min(cols) {
+                        let di = dy * cols + dx;
+                        if di < MAX_CHANGE_TILES && di < tile_count {
+                            dst.words[di >> 6] |= 1u64 << (di & 63);
+                        } else {
+                            dst.overflow = true;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn indices_into(&self, out: &mut Vec<usize>) {
         out.clear();
         if self.overflow {
@@ -463,14 +546,17 @@ impl Default for FrameHub {
 
 /// How soon the next capture should run.
 ///
-/// - While the Apple Pencil is active: fast (drawing responsiveness).
+/// - While pointer input samples are arriving (the last sample is fresh):
+///   the fast active cadence. Pointer input wakes capture immediately, so this
+///   only bounds how soon after a burst sample the next capture can run.
 /// - While a stream client is connected and the screen is changing: the preset cadence.
-/// - Static screen with a client: a relaxed 100 ms poll.
+/// - Static screen with a client: a relaxed 100 ms poll (backing off once the
+///   fresh input window ends so a paused pen does not keep BitBlt at 250 Hz).
 /// - No client: 120 ms (250 ms while the desktop window is hidden in the tray),
 ///   plus an immediate capture whenever a keyframe/wake is requested.
-fn desired_interval(shared: &AppShared, pen_active: bool, recent_change: bool) -> Duration {
+fn desired_interval(shared: &AppShared, pen_input_fresh: bool, recent_change: bool) -> Duration {
     let q = shared.current_quality();
-    if pen_active {
+    if pen_input_fresh {
         return Duration::from_millis(q.active_interval_ms());
     }
     if shared.clients.load(Ordering::Relaxed) == 0 {
@@ -488,6 +574,15 @@ fn desired_interval(shared: &AppShared, pen_active: bool, recent_change: bool) -
 }
 
 const RECENT_CHANGE_WINDOW: Duration = Duration::from_millis(900);
+/// Pointer samples arriving within this age keep capture on the fast active
+/// cadence. Older samples still act as pen focus for the scheduler, but no
+/// longer force rapid whole-screen polling by themselves.
+const PEN_INPUT_RECENT_MS: u64 = 24;
+
+fn pen_input_fresh(shared: &AppShared) -> bool {
+    let pen = shared.input.pen_snapshot();
+    pen.active && pen.age_ms <= PEN_INPUT_RECENT_MS
+}
 
 /// Capture thread entry point. Recreates GDI resources and its small surface
 /// pool when the chosen monitor changes, publishes only frames whose pixels
@@ -501,6 +596,7 @@ pub fn run_capture(shared: Arc<AppShared>) {
     let mut window_start = Instant::now();
     let mut last_capture_at = Instant::now() - Duration::from_secs(1);
     let mut next_frame_at = Instant::now();
+    let mut wake_seen = shared.capture_wake_epoch();
 
     loop {
         if shared.shutdown.load(Ordering::Acquire) {
@@ -583,9 +679,8 @@ pub fn run_capture(shared: Arc<AppShared>) {
         // Conditions can become more urgent while we sleep (pen touch, a new
         // client, or a forced keyframe frame); pull the next capture earlier.
         if session.is_some() {
-            let pen_active = shared.input.pen_snapshot().active;
             let recent = now.saturating_duration_since(last_change) < RECENT_CHANGE_WINDOW;
-            let desired = desired_interval(&shared, pen_active, recent);
+            let desired = desired_interval(&shared, pen_input_fresh(&shared), recent);
             let candidate = last_capture_at + desired;
             if candidate < next_frame_at {
                 next_frame_at = candidate;
@@ -597,8 +692,10 @@ pub fn run_capture(shared: Arc<AppShared>) {
 
         let now = Instant::now();
         if now < next_frame_at {
-            let sleep_for = (next_frame_at - now).min(Duration::from_millis(8));
-            std::thread::sleep(sleep_for);
+            // Sleep exactly until the next scheduled capture, or wake early
+            // when pointer input/keyframe/visibility asks for one sooner.
+            let wait_for = next_frame_at - now;
+            wake_seen = shared.wait_capture_wake(wake_seen, wait_for);
             continue;
         }
 
@@ -660,9 +757,8 @@ pub fn run_capture(shared: Arc<AppShared>) {
         }
         // If unchanged and not forced, dropping the surface returns it to the pool.
         let spent = tick_start.elapsed();
-        let pen_active = shared.input.pen_snapshot().active;
         let recent = last_change.elapsed() < RECENT_CHANGE_WINDOW;
-        let interval = desired_interval(&shared, pen_active, recent);
+        let interval = desired_interval(&shared, pen_input_fresh(&shared), recent);
         next_frame_at = tick_start + interval.max(spent);
     }
     shared.capture_fps_x10.store(0, Ordering::Relaxed);
@@ -826,5 +922,90 @@ mod tests {
         }
         let f = hub.publish(1, 1, vec![0; 4]);
         assert_eq!(f.seq, 1);
+    }
+
+    #[test]
+    fn remap_scaled_marks_destination_tiles_overlapping_dirty_source_tiles() {
+        // 1920x1080 -> 1440x810 (scale 0.75): source tile (1,1) spans
+        // x 128..256 / y 128..256, which becomes 96..192 -> dest tiles 0 and 1
+        // in both axes (2x2 tiles). Destination grid is 12x7.
+        let mut src = ChangeMap::empty(1920, 1080, TILE_SIZE);
+        src.set(1 * 15 + 1);
+        let mut dst = ChangeMap::empty(1440, 810, TILE_SIZE);
+        assert!(src.remap_scaled_into(1920, 1080, 1440, 810, &mut dst));
+        let mut indices = Vec::new();
+        dst.indices_into(&mut indices);
+        indices.sort_unstable();
+        assert_eq!(indices, vec![0, 1, 12, 13]);
+
+        // A source tile that lands inside one destination tile maps to
+        // exactly that tile: source (7,4) -> x 672..768, y 384..480 -> dest
+        // tile (5,3) (x 640..768, y 384..512).
+        let mut src = ChangeMap::empty(1920, 1080, TILE_SIZE);
+        src.set(4 * 15 + 7);
+        let mut dst = ChangeMap::empty(1440, 810, TILE_SIZE);
+        assert!(src.remap_scaled_into(1920, 1080, 1440, 810, &mut dst));
+        dst.indices_into(&mut indices);
+        assert_eq!(indices, vec![3 * 12 + 5]);
+
+        // Unsupported source grids report failure so the caller marks all.
+        let mut dst = ChangeMap::empty(1440, 810, TILE_SIZE);
+        assert!(!src.remap_scaled_into(800, 600, 1440, 810, &mut dst));
+        let overflow = ChangeMap::all(5000, 5000, TILE_SIZE);
+        assert!(!overflow.remap_scaled_into(5000, 5000, 1440, 810, &mut dst));
+    }
+
+    #[test]
+    fn fresh_pointer_input_uses_fast_cadence_then_backs_off_to_idle() {
+        use crate::app::Quality;
+        use crate::input::{MouseButton, PointerAction, PointerKind};
+
+        let monitor = crate::monitors::MonitorInfo {
+            index: 0,
+            device: "TEST".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        let shared = AppShared::new_live(
+            vec![monitor.clone()],
+            "TESTAB".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Balanced,
+            0,
+            false,
+        );
+        shared.client_connected();
+        assert_eq!(
+            desired_interval(&shared, pen_input_fresh(&shared), false),
+            Duration::from_millis(100),
+            "static screen waits for the relaxed poll"
+        );
+        assert_eq!(
+            desired_interval(&shared, pen_input_fresh(&shared), true),
+            Duration::from_millis(33),
+            "recent screen changes use the preset idle cadence"
+        );
+        // input_enabled=false still updates the pen tracker without touching
+        // the real OS mouse sink.
+        shared.input.handle_pointer(
+            1,
+            PointerAction::Down,
+            0.5,
+            0.5,
+            MouseButton::Left,
+            PointerKind::Pen,
+            0.5,
+            &monitor,
+        );
+        assert!(pen_input_fresh(&shared));
+        assert_eq!(
+            desired_interval(&shared, pen_input_fresh(&shared), false),
+            Duration::from_millis(4),
+            "fresh pointer samples wake capture on the fast cadence"
+        );
     }
 }

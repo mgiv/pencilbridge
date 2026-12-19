@@ -17,15 +17,17 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::images::{CroppedImageMut, Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use rayon::prelude::*;
 use turbojpeg::{Compressor, OutputBuf, PixelFormat, Subsamp};
 
 use crate::app::{AppShared, fit_dimensions};
-use crate::capture::{ChangeMap, StreamWork};
+use crate::capture::{ChangeMap, RawFrame, StreamWork};
 use crate::protocol::{encode_band_packet, encode_full_packet, encode_tile_packet};
-use crate::scheduler::{FoveatedScheduler, FramePlan, PenFocus, PlanContext, Tile, TileGrid};
+use crate::scheduler::{
+    FoveatedScheduler, FramePlan, PenFocus, PlanContext, PlannedTile, Tile, TileGrid,
+};
 
 /// Width of the desktop mirror preview (pixels).
 pub const PREVIEW_WIDTH: u32 = 512;
@@ -179,6 +181,62 @@ fn resize_into_bgra(
         .resize(&src_img, &mut dst_img, &options)
         .map_err(|e| format!("resize: {e}"))?;
     Ok(())
+}
+
+/// Resize one destination tile region of a downscaled stream directly from a
+/// source-cropped view into a reusable full-frame buffer. Cropping maps the
+/// source region onto the tile with the same sampling grid as a full-frame
+/// resize, so a pen-stroke update only pays for the dirty tile(s) instead of
+/// resizing the entire 1080p desktop.
+#[allow(clippy::too_many_arguments)]
+fn resize_tile_into_bgra(
+    resizer: &mut Resizer,
+    src_w: u32,
+    src_h: u32,
+    src: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+    dst: &mut [u8],
+    tile: &Tile,
+) -> Result<(), String> {
+    let src_needed = src_w as usize * src_h as usize * 4;
+    let dst_needed = dst_w as usize * dst_h as usize * 4;
+    if src.len() < src_needed || dst.len() < dst_needed || dst_w == 0 || dst_h == 0 {
+        return Err("invalid tile resize dimensions or buffer".into());
+    }
+    if tile.w == 0 || tile.h == 0 {
+        return Ok(());
+    }
+    let src_img = ImageRef::new(src_w, src_h, &src[..src_needed], PixelType::U8x4)
+        .map_err(|e| format!("tile resize source: {e}"))?;
+    let mut dst_img = Image::from_slice_u8(dst_w, dst_h, &mut dst[..dst_needed], PixelType::U8x4)
+        .map_err(|e| format!("tile resize destination: {e}"))?;
+    let mut dst_tile = CroppedImageMut::new(&mut dst_img, tile.x, tile.y, tile.w, tile.h)
+        .map_err(|e| format!("tile resize crop: {e}"))?;
+    let sx = src_w as f64 / dst_w as f64;
+    let sy = src_h as f64 / dst_h as f64;
+    let left = tile.x as f64 * sx;
+    let top = tile.y as f64 * sy;
+    let width = (tile.w as f64 * sx).min(src_w as f64 - left);
+    let height = (tile.h as f64 * sy).min(src_h as f64 - top);
+    let options = stream_resize_options().crop(left, top, width, height);
+    resizer
+        .resize(&src_img, &mut dst_tile, &options)
+        .map_err(|e| format!("tile resize: {e}"))?;
+    Ok(())
+}
+
+/// True when every pixel of a tile has identical bytes in both BGRA buffers.
+fn tile_pixels_equal(a: &[u8], b: &[u8], stride_px: u32, tile: &Tile) -> bool {
+    let stride = stride_px as usize * 4;
+    let row_bytes = tile.w as usize * 4;
+    for row in 0..tile.h as usize {
+        let off = (tile.y as usize + row) * stride + tile.x as usize * 4;
+        if a.get(off..off + row_bytes) != b.get(off..off + row_bytes) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Thread-local TurboJPEG compressor + reusable output buffer. Pool threads
@@ -511,6 +569,7 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
     let mut preview_dirty = false;
     let mut preview_seq: u64 = 0;
     let mut last_preview_publish: Option<Instant> = None;
+    let mut pending_preview: Option<Arc<RawFrame>> = None;
 
     let mut tile_pool: Option<TilePool> = None;
     let mut last_capture_seq: u64 = 0;
@@ -540,6 +599,7 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
             preview_buf = Vec::new();
             preview_dims_cur = (0, 0);
             preview_dirty = false;
+            pending_preview = None;
             tile_pool = None;
             grid = None;
             work_buf = Vec::new();
@@ -563,6 +623,40 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
             last_capture_seq = 0;
             last_preview_publish = None;
             continue;
+        }
+        // Desktop mirror preview: generated off the stream hot path, only
+        // when its 5 Hz slot is due and the window is visible. The frame's
+        // stream packets have already been queued by the time we get here.
+        if let Some(preview_raw) = pending_preview.take() {
+            if shared.is_ui_visible() {
+                if preview_resizer.is_none() {
+                    preview_resizer = Some(Resizer::new());
+                }
+                preview_seq = preview_seq.wrapping_add(1).max(1);
+                match make_preview(
+                    preview_resizer.as_mut().expect("preview resizer"),
+                    preview_raw.width,
+                    preview_raw.height,
+                    preview_raw.pixels(),
+                    &mut preview_buf,
+                ) {
+                    Ok(dims) => {
+                        preview_dims_cur = dims;
+                        preview_dirty = true;
+                        publish_preview_if_due(
+                            &shared,
+                            preview_seq,
+                            preview_dims_cur,
+                            &preview_buf,
+                            &mut preview_dirty,
+                            &mut last_preview_publish,
+                        );
+                    }
+                    Err(e) => shared.set_stream_error(Some(format!("Preview failed: {e}"))),
+                }
+            } else {
+                preview_dirty = false;
+            }
         }
         if preview_dirty {
             publish_preview_if_due(
@@ -599,35 +693,15 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
             }
         };
 
-        // Desktop mirror preview: only while the window is visible, generated
-        // from the raw capture at 512 px with a cheap bilinear downscale and
-        // published at a throttled rate.
-        if shared.is_ui_visible() {
-            if preview_resizer.is_none() {
-                preview_resizer = Some(Resizer::new());
-            }
-            preview_seq = preview_seq.wrapping_add(1).max(1);
-            match make_preview(
-                preview_resizer.as_mut().expect("preview resizer"),
-                raw.width,
-                raw.height,
-                raw.pixels(),
-                &mut preview_buf,
-            ) {
-                Ok(dims) => {
-                    preview_dims_cur = dims;
-                    preview_dirty = true;
-                    publish_preview_if_due(
-                        &shared,
-                        preview_seq,
-                        preview_dims_cur,
-                        &preview_buf,
-                        &mut preview_dirty,
-                        &mut last_preview_publish,
-                    );
-                }
-                Err(e) => shared.set_stream_error(Some(format!("Preview failed: {e}"))),
-            }
+        // Queue the desktop mirror preview only when its throttled slot is due
+        // and the window is visible. The downscale itself runs at the top of
+        // the next loop turn, after this frame's stream packets are queued, so
+        // an open PC window never adds preview latency to live pen updates.
+        if shared.is_ui_visible()
+            && last_preview_publish
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(PREVIEW_INTERVAL_MS))
+        {
+            pending_preview = Some(raw.clone());
         } else {
             preview_dirty = false;
         }
@@ -702,55 +776,101 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
         pending_keyframe = false;
         let force_full = force_keyframe || !has_sent;
         let native = raw.width == sw && raw.height == sh;
-        if !native {
-            if stream_resizer.is_none() {
-                stream_resizer = Some(Resizer::new());
-            }
-            if let Err(e) = resize_into_bgra(
-                stream_resizer.as_mut().expect("stream resizer"),
-                raw.width,
-                raw.height,
-                raw.pixels(),
-                sw,
-                sh,
-                &mut work_buf,
-                stream_resize_options(),
-            ) {
-                shared.set_stream_error(Some(format!("Resize failed: {e}")));
-                continue;
-            }
-        }
-        let frame_slice: &[u8] = if native {
-            raw.pixels()
-        } else {
-            work_buf.as_slice()
-        };
 
         if !force_full {
+            if pending
+                .as_ref()
+                .is_none_or(|p| !p.matches_dimensions(sw, sh, grid.tile_size))
+            {
+                pending = Some(ChangeMap::empty(sw, sh, grid.tile_size));
+            }
             if native {
                 // Accumulate changed tiles from the capture map (already carried
                 // across skipped frames by FrameHub) and list tiles still dirty.
-                let p = match pending.as_mut() {
-                    Some(p) if p.matches_dimensions(sw, sh, grid.tile_size) => p,
-                    _ => {
-                        pending = Some(ChangeMap::empty(sw, sh, grid.tile_size));
-                        pending.as_mut().expect("pending set")
-                    }
-                };
+                let p = pending.as_mut().expect("pending set");
                 match raw.changes.as_ref() {
                     Some(ch) if ch.matches_dimensions(sw, sh, grid.tile_size) => p.or(ch),
                     _ => *p = ChangeMap::all(sw, sh, grid.tile_size),
                 }
                 p.indices_into(&mut dirty_indices);
             } else {
-                find_dirty_tiles_into(
-                    frame_slice,
-                    &sent_buf,
-                    sw,
-                    grid,
-                    has_sent,
-                    &mut dirty_indices,
-                );
+                // Downscaled presets: map source dirty tiles onto the stream
+                // grid, resize only those destination tiles into work_buf, and
+                // drop candidates whose resized pixels equal the sent baseline.
+                {
+                    let p = pending.as_mut().expect("pending set");
+                    let mapped = raw
+                        .changes
+                        .as_ref()
+                        .is_some_and(|ch| ch.remap_scaled_into(raw.width, raw.height, sw, sh, p));
+                    if !mapped {
+                        *p = ChangeMap::all(sw, sh, grid.tile_size);
+                    }
+                    p.indices_into(&mut dirty_indices);
+                }
+                let needed = sw as usize * sh as usize * 4;
+                if work_buf.len() != needed || sent_buf.len() != needed {
+                    // Rebuild both baseline buffers with one full resize if they
+                    // are unexpectedly missing; the next frame takes the full path.
+                    if stream_resizer.is_none() {
+                        stream_resizer = Some(Resizer::new());
+                    }
+                    if let Err(e) = resize_into_bgra(
+                        stream_resizer.as_mut().expect("stream resizer"),
+                        raw.width,
+                        raw.height,
+                        raw.pixels(),
+                        sw,
+                        sh,
+                        &mut work_buf,
+                        stream_resize_options(),
+                    ) {
+                        shared.set_stream_error(Some(format!("Resize failed: {e}")));
+                        continue;
+                    }
+                    sent_buf.clear();
+                    sent_buf.extend_from_slice(&work_buf);
+                    has_sent = false;
+                } else {
+                    if stream_resizer.is_none() {
+                        stream_resizer = Some(Resizer::new());
+                    }
+                    let resizer = stream_resizer.as_mut().expect("stream resizer");
+                    let mut kept = 0usize;
+                    let mut failed = false;
+                    for read in 0..dirty_indices.len() {
+                        let idx = dirty_indices[read];
+                        let Some(tile) = grid.tiles.get(idx) else {
+                            continue;
+                        };
+                        if let Err(e) = resize_tile_into_bgra(
+                            resizer,
+                            raw.width,
+                            raw.height,
+                            raw.pixels(),
+                            sw,
+                            sh,
+                            &mut work_buf,
+                            tile,
+                        ) {
+                            shared.set_stream_error(Some(format!("Resize failed: {e}")));
+                            failed = true;
+                            break;
+                        }
+                        if tile_pixels_equal(&work_buf, &sent_buf, sw, tile) {
+                            if let Some(p) = pending.as_mut() {
+                                p.clear(idx);
+                            }
+                        } else {
+                            dirty_indices[kept] = idx;
+                            kept += 1;
+                        }
+                    }
+                    if failed {
+                        continue;
+                    }
+                    dirty_indices.truncate(kept);
+                }
             }
             if dirty_indices.is_empty() {
                 continue;
@@ -774,6 +894,32 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
                 },
             };
             scheduler.plan(grid, &dirty_indices, &plan_ctx)
+        };
+
+        // Full-frame paths (keyframe, first frame, or motion collapse) resize
+        // the whole frame only when one is actually about to be encoded.
+        if !native && (force_full || plan.full) {
+            if stream_resizer.is_none() {
+                stream_resizer = Some(Resizer::new());
+            }
+            if let Err(e) = resize_into_bgra(
+                stream_resizer.as_mut().expect("stream resizer"),
+                raw.width,
+                raw.height,
+                raw.pixels(),
+                sw,
+                sh,
+                &mut work_buf,
+                stream_resize_options(),
+            ) {
+                shared.set_stream_error(Some(format!("Resize failed: {e}")));
+                continue;
+            }
+        }
+        let frame_slice: &[u8] = if native {
+            raw.pixels()
+        } else {
+            work_buf.as_slice()
         };
 
         let encode_start = Instant::now();
@@ -858,11 +1004,14 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
                     tick_bytes = frame_bytes;
                     sent_packets = 1;
                     scheduler.mark_all_sent();
-                    if native {
-                        pending = Some(ChangeMap::empty(sw, sh, grid.tile_size));
-                    } else {
+                    if !native {
                         std::mem::swap(&mut work_buf, &mut sent_buf);
+                        let needed = sw as usize * sh as usize * 4;
+                        if work_buf.len() != needed {
+                            work_buf.resize(needed, 0);
+                        }
                     }
+                    pending = Some(ChangeMap::empty(sw, sh, grid.tile_size));
                     has_sent = true;
                 }
             } else {
@@ -896,11 +1045,14 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
                         let _ = shared.stream_tx.send(packet);
                         sent_packets = 1;
                         scheduler.mark_all_sent();
-                        if native {
-                            pending = Some(ChangeMap::empty(sw, sh, grid.tile_size));
-                        } else {
+                        if !native {
                             std::mem::swap(&mut work_buf, &mut sent_buf);
+                            let needed = sw as usize * sh as usize * 4;
+                            if work_buf.len() != needed {
+                                work_buf.resize(needed, 0);
+                            }
                         }
+                        pending = Some(ChangeMap::empty(sw, sh, grid.tile_size));
                         has_sent = true;
                     }
                     Err(e) => {
@@ -910,16 +1062,22 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
                 }
             }
         } else {
-            if tile_pool.is_none() {
-                match TilePool::new() {
-                    Ok(pool) => tile_pool = Some(pool),
-                    Err(e) => {
-                        shared.set_stream_error(Some(format!("Tile encoder pool failed: {e}")));
-                        had_error = true;
+            let planned = &plan.tiles;
+            let pool_ready = if planned.len() > 1 {
+                if tile_pool.is_none() {
+                    match TilePool::new() {
+                        Ok(pool) => tile_pool = Some(pool),
+                        Err(e) => {
+                            shared.set_stream_error(Some(format!("Tile encoder pool failed: {e}")));
+                            had_error = true;
+                        }
                     }
                 }
-            }
-            if let Some(pool) = tile_pool.as_ref() {
+                tile_pool.is_some()
+            } else {
+                true
+            };
+            if pool_ready {
                 let tick_ms = if pen.active {
                     quality.active_interval_ms()
                 } else {
@@ -927,54 +1085,66 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
                 };
                 let bg_budget = ((quality.bg_budget_per_sec() as u128 * tick_ms as u128) / 1000)
                     .max(16_384) as u64;
-                let planned = &plan.tiles;
                 let seqs: Vec<u32> = (0..planned.len())
                     .map(|_| next_seq(&mut seq_counter))
                     .collect();
                 let near_q = quality.near_quality();
                 let far_q = quality.far_quality();
                 let full_chroma = quality.full_chroma();
-                let results: Vec<Result<Vec<u8>, String>> = pool.pool.install(|| {
+                let encode_one = |pos: usize, plan_tile: &PlannedTile| -> Result<Vec<u8>, String> {
+                    let Some(tile) = grid.tiles.get(plan_tile.index) else {
+                        return Err("planned tile index out of range".into());
+                    };
+                    let q = if plan_tile.hot { near_q } else { far_q };
+                    // Hot tiles use 4:4:4 chroma; background tiles use 4:2:0
+                    // unless the preset always encodes 4:4:4.
+                    let chroma_444 = plan_tile.hot || full_chroma;
+                    with_jpeg_scratch(|scratch| {
+                        let jpeg = scratch.encode_region(
+                            frame_slice,
+                            sw,
+                            tile.x,
+                            tile.y,
+                            tile.w,
+                            tile.h,
+                            q,
+                            chroma_444,
+                        )?;
+                        Ok(encode_tile_packet(
+                            seqs[pos],
+                            tile.index,
+                            tile.x as u16,
+                            tile.y as u16,
+                            tile.w as u16,
+                            tile.h as u16,
+                            jpeg,
+                        ))
+                    })
+                };
+                // A single dirty tile (the common pen-stroke sample) encodes
+                // inline without waking a worker pool; bursts fan out in parallel.
+                let results: Vec<Result<Vec<u8>, String>> = if planned.len() <= 1 {
                     planned
-                        .par_iter()
+                        .iter()
                         .enumerate()
-                        .map(|(pos, plan_tile)| {
-                            let Some(tile) = grid.tiles.get(plan_tile.index) else {
-                                return Err("planned tile index out of range".into());
-                            };
-                            let q = if plan_tile.hot { near_q } else { far_q };
-                            // Hot tiles use 4:4:4 chroma; background tiles use 4:2:0
-                            // unless the preset always encodes 4:4:4.
-                            let chroma_444 = plan_tile.hot || full_chroma;
-                            with_jpeg_scratch(|scratch| {
-                                let jpeg = scratch.encode_region(
-                                    frame_slice,
-                                    sw,
-                                    tile.x,
-                                    tile.y,
-                                    tile.w,
-                                    tile.h,
-                                    q,
-                                    chroma_444,
-                                )?;
-                                Ok(encode_tile_packet(
-                                    seqs[pos],
-                                    tile.index,
-                                    tile.x as u16,
-                                    tile.y as u16,
-                                    tile.w as u16,
-                                    tile.h as u16,
-                                    jpeg,
-                                ))
-                            })
-                        })
+                        .map(|(pos, plan_tile)| encode_one(pos, plan_tile))
                         .collect()
-                });
+                } else {
+                    tile_pool
+                        .as_ref()
+                        .expect("tile pool ready")
+                        .pool
+                        .install(|| {
+                            planned
+                                .par_iter()
+                                .enumerate()
+                                .map(|(pos, plan_tile)| encode_one(pos, plan_tile))
+                                .collect()
+                        })
+                };
                 let mut bg_used: u64 = 0;
                 let mut bg_sent = 0u32;
-                for (pos, (plan_tile, result)) in
-                    planned.iter().zip(results.into_iter()).enumerate()
-                {
+                for (pos, (plan_tile, result)) in planned.iter().zip(results).enumerate() {
                     if !plan_tile.hot && bg_sent >= 1 && bg_used >= bg_budget {
                         break;
                     }
@@ -996,12 +1166,11 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
                             });
                             tick_bytes += len as u64;
                             let _ = shared.stream_tx.send(packet);
-                            if native {
-                                if let Some(p) = pending.as_mut() {
-                                    p.clear(plan_tile.index);
-                                }
-                            } else {
+                            if !native {
                                 copy_tile_into(&mut sent_buf, frame_slice, sw, tile);
+                            }
+                            if let Some(p) = pending.as_mut() {
+                                p.clear(plan_tile.index);
                             }
                             scheduler.mark_sent(plan_tile.index);
                             sent_packets += 1;
@@ -1647,6 +1816,110 @@ mod tests {
         })
         .expect("tile update after small change");
         assert!(!tile.is_frame_start);
+
+        shared.shutdown();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn scaled_tile_crop_resize_matches_full_frame_resize_exactly() {
+        let (w, h) = (1920u32, 1080u32);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let a = ((x * 7 + y * 3) & 255) as u8;
+                src[i] = a;
+                src[i + 1] = a.rotate_left(1) ^ (x & 31) as u8;
+                src[i + 2] = 255 - a;
+                src[i + 3] = 255;
+            }
+        }
+        for (sw, sh) in [(1440u32, 810u32), (1024, 576)] {
+            let mut full_resizer = Resizer::new();
+            let full = resize_bgra(&mut full_resizer, w, h, &src, sw, sh).unwrap();
+            let mut tile_resizer = Resizer::new();
+            let mut work = vec![0u8; (sw * sh * 4) as usize];
+            let grid = TileGrid::new(sw, sh);
+            for tile in &grid.tiles {
+                resize_tile_into_bgra(&mut tile_resizer, w, h, &src, sw, sh, &mut work, tile)
+                    .unwrap();
+            }
+            assert_eq!(
+                work, full,
+                "{sw}x{sh} tile-cropped resize must match full resize"
+            );
+        }
+    }
+
+    #[test]
+    fn downscaled_tile_update_resizes_only_the_changed_destination_tile() {
+        // 1152x648 -> Saver 1024x576 (non-native path).
+        let (w, h) = (1152u32, 648u32);
+        let shared = AppShared::new_live(
+            vec![test_monitor(w, h)],
+            "TESTAB".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Saver,
+            0,
+            false,
+        );
+        shared.set_ui_visible(false);
+        let mut rx = shared.stream_tx.subscribe();
+        let pipe_shared = shared.clone();
+        let handle = std::thread::spawn(move || run_pipeline(pipe_shared));
+
+        let mut frame = solid_bgra(w, h, [20, 30, 40, 255]);
+        shared.frames.publish(w, h, frame.clone());
+        let full = recv_until(&mut rx, Duration::from_secs(3), |p| {
+            matches!(p, PacketView::Full { .. })
+        })
+        .expect("initial Downscaled full frame");
+        match parse_packet(full.bytes.as_ref()) {
+            Some(PacketView::Full { width, height, .. }) => {
+                assert_eq!((width, height), (1024, 576))
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+
+        // Source pixels 500..508,500..508 lie within one source tile and map
+        // into destination tile (3,3) (x/y 384..512) of the 1024x576 stream.
+        fill_rect(&mut frame, w, 500, 500, 8, 8, [245, 245, 245, 255]);
+        shared.frames.publish(w, h, frame.clone());
+        let tile = recv_until(&mut rx, Duration::from_secs(2), |p| {
+            matches!(p, PacketView::Tile { .. })
+        })
+        .expect("downscaled tile update");
+        match parse_packet(tile.bytes.as_ref()) {
+            Some(PacketView::Tile {
+                index,
+                x,
+                y,
+                w: tw,
+                h: th,
+                ..
+            }) => {
+                assert_eq!(index, 3 * 8 + 3);
+                assert_eq!((x, y, tw, th), (384, 384, 128, 128));
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+
+        // A second small change elsewhere updates only its own tile as well.
+        fill_rect(&mut frame, w, 100, 100, 6, 6, [10, 200, 90, 255]);
+        shared.frames.publish(w, h, frame);
+        let tile2 = recv_until(&mut rx, Duration::from_secs(2), |p| {
+            matches!(p, PacketView::Tile { .. })
+        })
+        .expect("second downscaled tile update");
+        match parse_packet(tile2.bytes.as_ref()) {
+            Some(PacketView::Tile { index, x, y, .. }) => {
+                assert_eq!(index, 0);
+                assert_eq!((x, y), (0, 0));
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
 
         shared.shutdown();
         handle.join().unwrap();

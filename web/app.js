@@ -10,6 +10,7 @@
   const MAX_ZOOM = 4;
   const ZOOM_STEP = 1.3;
   const HOVER_MIN_INTERVAL_MS = 12;
+  const MAX_DECODE_IN_FLIGHT = 4;
 
   const $ = (id) => document.getElementById(id);
   const utf8Decoder = new TextDecoder();
@@ -57,7 +58,8 @@
     hasFull: false,
     hasFrameEver: false,
     ctx: null,
-    decodeChain: Promise.resolve(),
+    decodeQueue: [],
+    decodeActive: 0,
     pendingDecodes: 0,
 
     tool: 'left',
@@ -367,49 +369,140 @@
     if (isFull) s.full += 1; else s.tiles += 1;
   }
   function enqueuePacket(buffer) {
-    const session = state.session;
-    state.pendingDecodes += 1;
-    state.decodeChain = state.decodeChain
-      .then(async () => {
-        if (session !== state.session) return;
-        await applyPacket(buffer, session);
-      })
-      .catch((err) => { console.warn('PencilBridge packet error', err); })
-      .finally(() => { state.pendingDecodes = Math.max(0, state.pendingDecodes - 1); });
-  }
-
-  const PEER_MARK = 1;
-  async function applyPacket(buffer, session) {
     if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 1) return;
     const dv = new DataView(buffer);
     const type = dv.getUint8(0);
+    const total = buffer.byteLength;
+    let entry = null;
 
-    if (type === PEER_MARK && buffer.byteLength >= 16) {
+    if (type === PEER_MARK && total >= 16) {
       // Full frame: [1][seq u32][w u16][h u16][tile_size u16][quality u8][len u32][jpeg...]
-      const seq = dv.getUint32(1, true);
-      const width = dv.getUint16(5, true);
-      const height = dv.getUint16(7, true);
-      const tileSize = dv.getUint16(9, true);
-      const quality = dv.getUint8(11);
-      const len = dv.getUint32(12, true);
-      if (len === 0 || 16 + len !== buffer.byteLength) return;
-      const blob = new Blob([new Uint8Array(buffer, 16, len)], { type: 'image/jpeg' });
-      const bitmap = await decodeJpeg(blob);
-      if (session !== state.session) { closeBitmap(bitmap); return; }
-      const dimsChanged = width !== state.streamW || height !== state.streamH;
-      if (els.canvas.width !== width || els.canvas.height !== height) {
-        els.canvas.width = width;
-        els.canvas.height = height;
+      const jpegLen = dv.getUint32(12, true);
+      if (jpegLen === 0 || 16 + jpegLen !== total) return;
+      entry = {
+        type: 1, bytes: total,
+        seq: dv.getUint32(1, true), width: dv.getUint16(5, true), height: dv.getUint16(7, true),
+        tileSize: dv.getUint16(9, true), quality: dv.getUint8(11), jpegOffset: 16, jpegLen,
+      };
+    } else if (type === 3 && total >= 24) {
+      // Band of a full frame:
+      // [3][seq u32][band_index u16][band_count u16][w u16][h u16][tile_size u16]
+      // [quality u8][y u16][band_h u16][len u32][jpeg...]
+      const bandIndex = dv.getUint16(5, true);
+      const bandCount = dv.getUint16(7, true);
+      const jpegLen = dv.getUint32(20, true);
+      if (jpegLen === 0 || 24 + jpegLen !== total || bandCount === 0 || bandIndex >= bandCount) return;
+      entry = {
+        type: 3, bytes: total,
+        seq: dv.getUint32(1, true), bandIndex, bandCount,
+        width: dv.getUint16(9, true), height: dv.getUint16(11, true), tileSize: dv.getUint16(13, true),
+        quality: dv.getUint8(15), y: dv.getUint16(16, true), bandH: dv.getUint16(18, true),
+        jpegOffset: 24, jpegLen,
+      };
+    } else if (type === 2 && total >= 19) {
+      // Tile: [2][seq u32][index u16][x u16][y u16][w u16][h u16][len u32][jpeg...]
+      const jpegLen = dv.getUint32(15, true);
+      if (jpegLen === 0 || 19 + jpegLen !== total) return;
+      entry = {
+        type: 2, bytes: total,
+        seq: dv.getUint32(1, true), index: dv.getUint16(5, true),
+        x: dv.getUint16(7, true), y: dv.getUint16(9, true), w: dv.getUint16(11, true), h: dv.getUint16(13, true),
+        jpegOffset: 19, jpegLen,
+      };
+    } else {
+      return;
+    }
+
+    entry.session = state.session;
+    entry.blob = new Blob([new Uint8Array(buffer, entry.jpegOffset, entry.jpegLen)], { type: 'image/jpeg' });
+    entry.started = false;
+    entry.done = false;
+    entry.bitmap = null;
+    state.decodeQueue.push(entry);
+    state.pendingDecodes = state.decodeQueue.length;
+    pumpDecodeQueue();
+  }
+
+  // Start JPEG decodes concurrently (up to MAX_DECODE_IN_FLIGHT) but commit
+  // their bitmaps strictly in arrival order. This keeps frame/band/tile
+  // ordering exact while letting the four complete-frame bands and tile bursts
+  // decode in parallel instead of summing their decode times.
+  function pumpDecodeQueue() {
+    const q = state.decodeQueue;
+    for (let i = 0; i < q.length && state.decodeActive < MAX_DECODE_IN_FLIGHT; i++) {
+      const entry = q[i];
+      if (entry.started) continue;
+      entry.started = true;
+      state.decodeActive += 1;
+      const blob = entry.blob;
+      entry.blob = null;
+      decodeJpeg(blob).then((bitmap) => {
+        if (entry.session !== state.session) {
+          closeBitmap(bitmap);
+          entry.done = true;
+          return;
+        }
+        entry.bitmap = bitmap;
+        entry.done = true;
+      }, (err) => {
+        entry.done = true;
+        console.warn('PencilBridge packet error', err);
+      }).then(() => {
+        state.decodeActive = Math.max(0, state.decodeActive - 1);
+        pumpDecodeQueue();
+        commitDecodeQueue();
+      });
+    }
+  }
+
+  function commitDecodeQueue() {
+    while (state.decodeQueue.length && state.decodeQueue[0].done) {
+      const entry = state.decodeQueue.shift();
+      state.pendingDecodes = state.decodeQueue.length;
+      if (entry.session !== state.session) {
+        closeBitmap(entry.bitmap);
+        entry.bitmap = null;
+        continue;
       }
-      state.streamW = width;
-      state.streamH = height;
-      state.tileSize = tileSize;
-      const ctx = els.canvas.getContext('2d', { alpha: false, desynchronized: true });
+      if (entry.bitmap) {
+        applyDecodedPacket(entry);
+        closeBitmap(entry.bitmap);
+        entry.bitmap = null;
+      }
+    }
+  }
+
+  function resetDecodeQueue() {
+    for (const entry of state.decodeQueue) {
+      closeBitmap(entry.bitmap);
+      entry.bitmap = null;
+    }
+    state.decodeQueue.length = 0;
+    state.pendingDecodes = 0;
+  }
+
+  const PEER_MARK = 1;
+  function applyDecodedPacket(entry) {
+    const bitmap = entry.bitmap;
+    const sessionOk = entry.session === state.session;
+    if (!sessionOk) return;
+    const type = entry.type;
+
+    if (type === 1) {
+      const dimsChanged = entry.width !== state.streamW || entry.height !== state.streamH;
+      const firstFull = !state.hasFull;
+      if (els.canvas.width !== entry.width || els.canvas.height !== entry.height) {
+        els.canvas.width = entry.width;
+        els.canvas.height = entry.height;
+      }
+      state.streamW = entry.width;
+      state.streamH = entry.height;
+      state.tileSize = entry.tileSize;
+      const ctx = state.ctx || els.canvas.getContext('2d', { alpha: false, desynchronized: true });
       state.ctx = ctx;
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(bitmap, 0, 0, width, height);
-      closeBitmap(bitmap);
+      ctx.drawImage(bitmap, 0, 0, entry.width, entry.height);
       if (dimsChanged && state.hasFull) {
         state.zoom = 1;
         state.panX = 0;
@@ -418,49 +511,34 @@
       state.hasFull = true;
       state.hasFrameEver = true;
       els.canvas.classList.add('visible');
-      els.canvas.dataset.seq = String(seq);
-      els.canvas.dataset.quality = String(quality);
+      els.canvas.dataset.seq = String(entry.seq);
+      els.canvas.dataset.quality = String(entry.quality);
       els.emptyHint.hidden = true;
-      state.stats.lastFullSeq = seq;
-      clampPan();
-      layoutCanvas();
-      notePacket(buffer.byteLength, true);
+      state.stats.lastFullSeq = entry.seq;
+      if (dimsChanged || firstFull) {
+        clampPan();
+        layoutCanvas();
+      }
+      notePacket(entry.bytes, true);
       return;
     }
 
-    if (type === 3 && buffer.byteLength >= 24) {
-      // Band of a full frame:
-      // [3][seq u32][band_index u16][band_count u16][w u16][h u16][tile_size u16]
-      // [quality u8][y u16][band_h u16][len u32][jpeg...]
-      const seq = dv.getUint32(1, true);
-      const bandIndex = dv.getUint16(5, true);
-      const bandCount = dv.getUint16(7, true);
-      const width = dv.getUint16(9, true);
-      const height = dv.getUint16(11, true);
-      const tileSize = dv.getUint16(13, true);
-      const quality = dv.getUint8(15);
-      const y = dv.getUint16(16, true);
-      const bandH = dv.getUint16(18, true);
-      const len = dv.getUint32(20, true);
-      if (len === 0 || 24 + len !== buffer.byteLength || bandCount === 0 || bandIndex >= bandCount) return;
-      const blob = new Blob([new Uint8Array(buffer, 24, len)], { type: 'image/jpeg' });
-      const bitmap = await decodeJpeg(blob);
-      if (session !== state.session) { closeBitmap(bitmap); return; }
-      const dimsChanged = width !== state.streamW || height !== state.streamH;
-      if (els.canvas.width !== width || els.canvas.height !== height) {
-        els.canvas.width = width;
-        els.canvas.height = height;
+    if (type === 3) {
+      const dimsChanged = entry.width !== state.streamW || entry.height !== state.streamH;
+      const firstFull = !state.hasFull;
+      if (els.canvas.width !== entry.width || els.canvas.height !== entry.height) {
+        els.canvas.width = entry.width;
+        els.canvas.height = entry.height;
       }
-      state.streamW = width;
-      state.streamH = height;
-      state.tileSize = tileSize;
-      const ctx = els.canvas.getContext('2d', { alpha: false, desynchronized: true });
+      state.streamW = entry.width;
+      state.streamH = entry.height;
+      state.tileSize = entry.tileSize;
+      const ctx = state.ctx || els.canvas.getContext('2d', { alpha: false, desynchronized: true });
       state.ctx = ctx;
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(bitmap, 0, y, width, bandH);
-      closeBitmap(bitmap);
-      if (bandIndex === 0) {
+      ctx.drawImage(bitmap, 0, entry.y, entry.width, entry.bandH);
+      if (entry.bandIndex === 0) {
         if (dimsChanged && state.hasFull) {
           state.zoom = 1;
           state.panX = 0;
@@ -469,36 +547,25 @@
         state.hasFull = true;
         state.hasFrameEver = true;
         els.canvas.classList.add('visible');
-        els.canvas.dataset.quality = String(quality);
+        els.canvas.dataset.quality = String(entry.quality);
         els.emptyHint.hidden = true;
-        state.stats.lastFullSeq = seq;
-        clampPan();
-        layoutCanvas();
+        state.stats.lastFullSeq = entry.seq;
+        if (dimsChanged || firstFull) {
+          clampPan();
+          layoutCanvas();
+        }
       }
-      els.canvas.dataset.seq = String(seq);
-      notePacket(buffer.byteLength, bandIndex === 0);
+      els.canvas.dataset.seq = String(entry.seq);
+      notePacket(entry.bytes, entry.bandIndex === 0);
       return;
     }
 
-    if (type === 2 && buffer.byteLength >= 19) {
-      // Tile: [2][seq u32][index u16][x u16][y u16][w u16][h u16][len u32][jpeg...]
+    if (type === 2) {
       if (!state.hasFull || !state.ctx) return;
-      const x = dv.getUint16(7, true);
-      const y = dv.getUint16(9, true);
-      const w = dv.getUint16(11, true);
-      const h = dv.getUint16(13, true);
-      const len = dv.getUint32(15, true);
-      if (len === 0 || 19 + len !== buffer.byteLength) return;
-      const seq = dv.getUint32(1, true);
-      const blob = new Blob([new Uint8Array(buffer, 19, len)], { type: 'image/jpeg' });
-      const bitmap = await decodeJpeg(blob);
-      if (session !== state.session || !state.hasFull || !state.ctx) { closeBitmap(bitmap); return; }
-      state.ctx.drawImage(bitmap, x, y, w, h);
-      closeBitmap(bitmap);
-      const tiles = dv.getUint16(5, true);
-      els.canvas.dataset.lastTile = String(tiles);
-      els.canvas.dataset.seq = String(seq);
-      notePacket(buffer.byteLength, false);
+      state.ctx.drawImage(bitmap, entry.x, entry.y, entry.w, entry.h);
+      els.canvas.dataset.lastTile = String(entry.index);
+      els.canvas.dataset.seq = String(entry.seq);
+      notePacket(entry.bytes, false);
     }
   }
 
@@ -710,6 +777,7 @@
     state.connected = false;
     state.connecting = false;
     state.session += 1;
+    resetDecodeQueue();
     clearTimeout(state.retryTimer);
     state.retryTimer = 0;
     if (ws) {
@@ -847,6 +915,7 @@
     state.connected = false;
     state.connecting = false;
     state.session += 1;
+    resetDecodeQueue();
     state.hasFull = false;
     closeSettings();
     stopPing();
@@ -954,6 +1023,7 @@
     state.connecting = false;
     state.retryDelay = 1000;
     state.session += 1;
+    resetDecodeQueue();
     state.hasFull = false;
     state.rtt = null;
     state.inputEnabled = true;
@@ -1288,8 +1358,8 @@
       ev.preventDefault();
       state.touches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
       if (state.pen && state.pen.isTouch && state.pen.id === ev.pointerId) {
-        sendMoveFromEvent(ev, state.pen);
         updateRingFromEvent(ev, true);
+        sendMoveFromEvent(ev, state.pen);
       } else if (state.gesture && state.touches.size >= 2) {
         updateGesture();
       }
@@ -1298,8 +1368,9 @@
     if (state.pen && state.pen.id !== ev.pointerId) return;
     if (state.pen) {
       ev.preventDefault();
-      sendMoveFromEvent(ev, state.pen);
+      // Move the local ring first so feedback never waits on socket sends.
       updateRingFromEvent(ev, true);
+      sendMoveFromEvent(ev, state.pen);
       return;
     }
     // Hover (mouse move without buttons, or Apple Pencil hover on supported iPads).

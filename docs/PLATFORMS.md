@@ -31,6 +31,11 @@ shared config dir (`%APPDATA%\PencilBridge` on Windows,
 `PENCILBRIDGE_CONFIG_DIR`): `trusted-devices.json` and `tls/ca.pem`,
 `tls/ca-key.pem` (0600 on Unix). No OS TLS store or native crypto backend is
 required; the QR pre-shared secret and PIN salt exist only in process memory.
+Latency features are shared too: pointer input wakes the capture thread
+immediately (4 ms minimum spacing while samples are fresh, then backoff),
+downscaled tile updates crop-resize only dirty destination tiles, each
+WebSocket reader is decoupled from its stream writer, and the TLS listener sets
+`TCP_NODELAY` on accepted sockets before the rustls handshake.
 
 ### Linux backend details and current limits
 
