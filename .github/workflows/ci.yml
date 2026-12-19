@@ -58,7 +58,9 @@ jobs:
       - name: Check embedded web client syntax
         run: |
           node --check web/app.js
+          node --check web/crypto.js
           node --check scripts/smoke.mjs
+          node --check scripts/crypto/e2e.mjs
 
       - name: Run tests (Windows)
         if: runner.os == 'Windows'

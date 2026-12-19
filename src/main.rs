@@ -220,6 +220,7 @@ fn poll(s: &mut UiState, _t: f64, tx: &mut Tx) -> bool {
         || a.last_tick_hot != b.last_tick_hot
         || a.last_tick_full != b.last_tick_full
         || a.clients != b.clients
+        || a.encrypted_clients != b.encrypted_clients
         || a.trusted_count != b.trusted_count
         || a.capture_status != b.capture_status
         || a.capture_error != b.capture_error
@@ -506,6 +507,7 @@ fn preview_card(s: &UiState, p: &Palette) -> El {
 fn connect_card(s: &UiState, p: &Palette) -> El {
     let copied = s.copied_until_ms > s.snap.now_ms;
     let secured = s.shared.base_url.starts_with("https://");
+    let encrypted = s.snap.encrypted_clients > 0;
     let trusted_count = s.snap.trusted_count;
     let code_font = if s.shared.token.len() > 9 {
         13.0
@@ -537,6 +539,8 @@ fn connect_card(s: &UiState, p: &Palette) -> El {
                 .child(el().grow(1.0))
                 .child(if secured {
                     pill("HTTPS", p.blue, p.blue_soft, 10.5)
+                } else if encrypted {
+                    pill("Encrypted", p.green, p.green_soft, 10.5)
                 } else {
                     pill("LAN only", p.muted, p.well, 10.5)
                 }),
@@ -1431,6 +1435,10 @@ mod tests {
         ] {
             assert!(tree.contains(label), "missing accessible control: {label}");
         }
+        assert!(
+            tree.contains("Encrypted"),
+            "connect card should show encrypted clients"
+        );
         for key in [
             "root",
             "header",

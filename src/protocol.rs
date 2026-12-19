@@ -10,7 +10,7 @@ pub const PACKET_FULL: u8 = 1;
 /// Binary packet type for one dirty tile (JPEG).
 pub const PACKET_TILE: u8 = 2;
 /// Binary packet type for one horizontal band of a complete frame (JPEG).
-/// Sent to clients that advertise band support with ws?k=...&v=2; four bands
+/// Sent to clients that advertise band support (v=2 on /ws?k, /ws?d or /ws?e=1); four bands
 /// are encoded in parallel and composited in order by the iPad client.
 pub const PACKET_BAND: u8 = 3;
 
@@ -302,6 +302,46 @@ pub fn pong_json(t: f64, input_enabled: bool, server_ms: u64) -> String {
         "t": t,
         "input": input_enabled,
         "server_ms": server_ms,
+    })
+    .to_string()
+}
+
+/// Encrypted-transport handshake offer (plaintext text frame).
+pub fn crypto_hello_json(
+    sid: &str,
+    eph: &str,
+    salt: &str,
+    argon2_m: u32,
+    argon2_t: u32,
+    argon2_p: u32,
+) -> String {
+    serde_json::json!({
+        "type": "crypto_hello",
+        "v": 1,
+        "sid": sid,
+        "eph": eph,
+        "salt": salt,
+        "kdf": { "m": argon2_m, "t": argon2_t, "p": argon2_p },
+    })
+    .to_string()
+}
+
+/// Server key-confirmation reply (plaintext text frame, sent before switching
+/// to encrypted binary records).
+pub fn crypto_ready_json(proof: &str) -> String {
+    serde_json::json!({
+        "type": "crypto_ready",
+        "v": 1,
+        "proof": proof,
+    })
+    .to_string()
+}
+
+pub fn crypto_error_json(code: &str, message: &str) -> String {
+    serde_json::json!({
+        "type": "crypto_error",
+        "code": code,
+        "message": message,
     })
     .to_string()
 }

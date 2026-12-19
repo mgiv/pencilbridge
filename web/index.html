@@ -15,7 +15,8 @@
   <link rel="icon" href="/favicon.ico?v=2" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png?v=2">
   <link rel="stylesheet" href="/style.css?v=4">
-  <script src="/app.js?v=4" defer></script>
+  <script src="/crypto.js?v=1" defer></script>
+  <script src="/app.js?v=5" defer></script>
 </head>
 <body>
   <div id="app" class="app">
@@ -98,7 +99,7 @@
           <p id="connectError" class="form-error" role="alert"></p>
           <button id="connectBtn" class="btn btn-primary" type="submit">Connect</button>
         </form>
-        <p class="fineprint">Use the same Wi-Fi as your PC. The code protects the screen stream and mouse input on your local network.</p>
+        <p id="connectFineprint" class="fineprint">Use the same Wi-Fi as your PC. Video, input and pairing stay encrypted on your local network.</p>
       </div>
     </div>
 
@@ -150,6 +151,13 @@
             <div class="setting-desc">Overlay resolution, frame rate, bandwidth and latency.</div>
           </div>
           <button class="switch" id="optStats" type="button" role="switch" aria-checked="false" aria-label="Stream stats"><span></span></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Encrypt stream</div>
+            <div class="setting-desc" id="encryptDesc">Encrypt video, input and pairing over plain HTTP.</div>
+          </div>
+          <button class="switch" id="optEncrypt" type="button" role="switch" aria-checked="true" aria-label="Encrypt stream"><span></span></button>
         </div>
         <div class="setting-row">
           <div>

@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod capture;
+pub mod crypto;
 pub mod dialog;
 pub mod input;
 pub mod monitors;

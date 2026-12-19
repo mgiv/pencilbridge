@@ -65,17 +65,27 @@ Put the Apple Pencil on the mirrored screen to draw. The right-hand toolbar swit
 
 The **Mouse input** switch in the PC app arms or pauses input injection. Turning it off, disconnecting the iPad or closing the app releases any held mouse button.
 
+### Encrypted stream (default)
+
+The tablet encrypts its WebSocket with an app-layer protocol, so video, pointer input and control messages stay unreadable on the Wi-Fi without installing a CA certificate or owning a domain. **Encrypt stream** is on by default in **Setup** on the tablet; it works over plain HTTP because the bundled crypto library (`web/crypto.js`) is pure JavaScript and does not need WebCrypto/`crypto.subtle`. The PC still accepts plaintext connections for older cached PWAs, other scripts, or when the switch is turned off.
+
+- **Handshake:** ephemeral X25519 key agreement, HKDF-SHA256 and ChaCha20-Poly1305; both sides confirm their keys before any stream data flows. After the handshake every WebSocket data frame is an encrypted binary record with a per-direction counter; tampering, replay or plaintext injection closes the connection.
+- **QR link:** the QR code carries a random 256-bit secret in the URL fragment (`#k=<code>&s=<64 hex>`), which browsers never send in the HTTP request. Scanning the QR authenticates with that secret directly, without the slow KDF. The secret rotates every time the PC app starts.
+- **Typed code:** manually entering the 6-letter code derives a key with Argon2id (19 MiB, t=2) once per attempt. The PC allows one PIN handshake at a time and pauses PIN attempts after repeated failures (2 s, doubling to 60 s); QR and trusted-device reconnects are unaffected.
+- **Trusted device:** encrypted reconnects derive a non-reversible key id and key from the stored device-token hash, so the raw token is never put in a URL.
+- **Limits:** the HTML/JS/CSS assets and `/health` are still served over plain HTTP unless HTTPS is enabled, so an active attacker who can modify the page itself can strip or disable encryption. The 6-letter code is low-entropy by design: keep the PC on a trusted LAN, and treat `trusted-devices.json` as a private credential file because its hashes are used to derive device handshake keys.
+
 ### Trusted devices
 
-After connecting, open **Setup** on the tablet and turn on **Trusted device**. The browser stores a random 256-bit device token in `localStorage`; the PC stores only its SHA-256 hash in `trusted-devices.json` under the platform config directory. On the next visit the tablet sends that token instead of the pairing code, so it reconnects without the PIN even after the PC restarts. Turn the switch off on the tablet to revoke its token, or use **Forget all** next to **Trusted devices** in the PC's Connect card to revoke every device (the card shows the current count).
+After connecting, open **Setup** on the tablet and turn on **Trusted device**. The browser stores a random 256-bit device token in `localStorage`; the PC stores only its SHA-256 hash in `trusted-devices.json` under the platform config directory. On the next visit the tablet authenticates with a key derived from that token (or sends the token on legacy plaintext connections) instead of the pairing code, so it reconnects without the PIN even after the PC restarts. Turn the switch off on the tablet to revoke its token, or use **Forget all** next to **Trusted devices** in the PC's Connect card to revoke every device (the card shows the current count).
 
 ### HTTPS (optional)
 
-HTTPS runs alongside the normal HTTP listener. Start PencilBridge with `PENCILBRIDGE_HTTPS=1` (HTTPS listens on 8771 by default; change it with `PENCILBRIDGE_HTTPS_PORT`). On first start PencilBridge creates a local CA in `<config-dir>/tls/` and serves its certificate over HTTP:
+HTTPS is separate from the default app-layer encryption and is only needed when you want browser-level TLS (for example to get a secure origin). A managed iPad that cannot install a CA profile can still use **Encrypt stream** over plain HTTP. To enable HTTPS, start PencilBridge with `PENCILBRIDGE_HTTPS=1` (HTTPS listens on 8771 by default; change it with `PENCILBRIDGE_HTTPS_PORT`). On first start PencilBridge creates a local CA in `<config-dir>/tls/` and serves its certificate over HTTP:
 
 1. With the iPad on the same Wi-Fi, open `http://<pc-ip>:8770/ca.cer` in Safari, allow the download, then install the profile in **Settings → Profile Downloaded**.
 2. Enable full trust in **Settings → General → About → Certificate Trust Settings** for **PencilBridge Local CA**.
-3. Make sure TCP 8771 (HTTPS) is allowed through the PC firewall, then scan the new QR code or open the printed invite URL: it now uses `https://<pc-ip>:8771/?k=<code>`, the tablet connects over `wss://`, and the PC card shows **HTTPS** instead of **LAN only**.
+3. Make sure TCP 8771 (HTTPS) is allowed through the PC firewall, then scan the new QR code or open the printed invite URL: it now uses `https://<pc-ip>:8771/#k=<code>&s=<hex>`, the tablet connects over `wss://` (with the app-layer encryption on top), and the PC card shows **HTTPS** instead of **Encrypted**/**LAN only**.
 
 The local CA (`ca.pem`, `ca-key.pem`) persists in the config directory while a fresh one-year leaf certificate is generated on each start for the current LAN IP and hostname, so changing networks does not require reinstalling the CA (restart after the PC's IP changes). To use a certificate you already manage (mkcert, Tailscale, a public CA with DNS-01, etc.), set `PENCILBRIDGE_TLS_CERT` and `PENCILBRIDGE_TLS_KEY` to PEM files; that also enables HTTPS automatically. Public ACME/Let's Encrypt cannot issue a certificate for a bare LAN IP, which is why the built-in option uses a local CA.
 
@@ -130,14 +140,14 @@ Presets: Saver (1024×576, 4:2:0 complete frames, ~2 MB/s background budget, 20 
 ### Wire format
 
 - Server → client WebSocket binary packets: **Full** (type 1, 16-byte header), **Tile** (type 2, 19-byte header) and **Band** (type 3, 24-byte header, four horizontal JPEG bands sharing a frame sequence). All integers are little-endian.
-- Authentication and capability negotiation: the updated PWA connects with `/ws?k=<code>&v=2` for the pairing code or `/ws?d=<device-token>&v=2` for a trusted device, and advertises band support. The server only emits band frames while every connected client advertised `v>=2`; otherwise (cached older PWA, or a script omitting `v`) it falls back to single-JPEG Full frames, which the v2 client also understands. A client that lags the broadcast ring is drained and resumed at the next complete-frame boundary.
-- Client → server JSON text: pointer messages (`down`/`move`/`up`/`hover`/`cancel`, normalized `x`/`y`, optional button/pressure/pointer/seq), `{"type":"ping","t":…}` every 2 s, and trusted-device control `{"type":"trust","name":"…"}` / `{"type":"untrust","token":"…"}`. Server JSON: `hello` (protocol/version/geometry), `pong` (echoed `t`, input-armed state, server clock), and `trusted` (id/token/name) / `untrusted` (revoked) / `trust_error` (message). The server also sends a WebSocket protocol Ping every 10 s and closes connections silent for three intervals (at least 30 s).
+- Authentication, encryption and capability negotiation: with **Encrypt stream** on (default), the updated PWA connects to `/ws?e=1&v=2` with no credentials in the URL, runs the X25519/HKDF/ChaCha20-Poly1305 JSON handshake (QR-fragment secret, Argon2id typed code or trusted-device key id) and then wraps every JSON control message and binary stream packet in an encrypted record. With the switch off or on an older server it falls back to `/ws?k=<code>&v=2` for the pairing code or `/ws?d=<device-token>&v=2` for a trusted device. Every v2 connection advertises band support; the server only emits band frames while every connected client advertised `v>=2`; otherwise (cached older PWA, or a script omitting `v`) it falls back to single-JPEG Full frames, which the v2 client also understands. A client that lags the broadcast ring is drained and resumed at the next complete-frame boundary.
+- JSON messages: pointer messages (`down`/`move`/`up`/`hover`/`cancel`, normalized `x`/`y`, optional button/pressure/pointer/seq), `{"type":"ping","t":…}` every 2 s, and trusted-device control `{"type":"trust","name":"…"}` / `{"type":"untrust","token":"…"}`. Server JSON: `hello` (protocol/version/geometry), `pong` (echoed `t`, input-armed state, server clock), and `trusted` (id/token/name) / `untrusted` (revoked) / `trust_error` (message). These are text frames on legacy connections and UTF-8 payloads inside encrypted binary records on `/ws?e=1`. The server also sends a WebSocket protocol Ping every 10 s and closes connections silent for three intervals (at least 30 s).
 
 The complete byte layouts, message fields, band compositing rules, lag recovery and keepalive behavior are documented in **[docs/PROTOCOL.md](docs/PROTOCOL.md)**.
 
 ### Security and limits
 
-- Pairing code: six letters from an unambiguous alphabet (no digits), required by the WebSocket upgrade unless a trusted-device token is presented; static files, `/health`, `/ca.cer` and `/ca.crt` are unauthenticated. The code is stored in the tablet browser's `localStorage`; scanning the QR link saves it automatically. Trusted-device tokens are 256-bit random values stored only as SHA-256 hashes on the PC. **LAN only:** HTTP is unencrypted by default and there is no rate limiting, so enable HTTPS for encrypted transport and never expose the ports to the internet; use it on a trusted home/office network.
+- Pairing code: six letters from an unambiguous alphabet (no digits). Legacy plaintext WebSockets require it in the upgrade query (or a trusted-device token); `/ws?e=1` carries no credentials in the URL and authenticates inside the encrypted handshake with the typed code, the QR-fragment secret or a derived trusted-device key. Static files, `/health`, `/ca.cer` and `/ca.crt` are unauthenticated. The code is stored in the tablet browser's `localStorage`; scanning the QR link saves it (with the QR secret kept in `sessionStorage`) automatically. Trusted-device tokens are 256-bit random values; the PC stores only SHA-256 hashes, but those hashes are used to derive encrypted-handshake keys, so keep `trusted-devices.json` private. The PC serializes PIN handshakes and throttles repeated failures (3 free, then 2 s doubling to 60 s); there is no other rate limiting. **LAN only:** keep the ports off the internet. With **Encrypt stream** on, the WebSocket is encrypted over HTTP, but the page assets and `/health` remain plain HTTP unless HTTPS is enabled, and an active attacker who can modify the page can disable encryption.
 - Input is real mouse input: mouse buttons and absolute pointer movement (Apple Pencil tip = left click by default, stylus eraser button = right click). Pressure and pointer type are sent and shown in the UI, but the Windows and X11 mouse-injection paths have no pressure channel, so pressure-sensitive brushes see mouse input. Pressure/tilt via platform pen APIs is not implemented yet.
 - Hover cursor requires an Apple Pencil hover-capable iPad (M2/M4 iPad Pro or newer); it can be turned off in Setup. On other tablets/iPads the pointer moves on touch/drag.
 - Apple Pencil single-tap interaction works like a click. Drawing apps that capture the pointer receive drags/curves; the browser client sends coalesced pointer samples when Safari provides them.
@@ -158,7 +168,7 @@ Optional environment variables (same on Windows and Linux):
 | `PENCILBRIDGE_HTTPS` | off | Set `1` to serve HTTPS alongside HTTP using the built-in local CA. |
 | `PENCILBRIDGE_HTTPS_PORT` | `8771` | HTTPS listen port (`0` binds an ephemeral port). |
 | `PENCILBRIDGE_TLS_CERT` / `PENCILBRIDGE_TLS_KEY` | unset | Paths to PEM certificate (chain) and private key; set both to use a custom certificate and enable HTTPS. |
-| `PENCILBRIDGE_CONFIG_DIR` | `%APPDATA%\PencilBridge` (Windows) / `~/.config/pencilbridge` (Linux) | Persistent trusted-device store and local TLS CA. |
+| `PENCILBRIDGE_CONFIG_DIR` | `%APPDATA%\PencilBridge` (Windows) / `~/.config/pencilbridge` (Linux) | Persistent trusted-device store and local TLS CA. Treat this directory as private (the trusted-device hashes also derive encrypted-handshake keys). |
 
 ## Development and verification
 
@@ -170,9 +180,19 @@ cargo run -- --snap target/ui-crisp.png --scene crisp
 cargo run -- --snap target/ui-paused.png --scene paused
 cargo run -- --snap target/ui-monitor2.png --scene monitor2
 node --check web/app.js
+node --check web/crypto.js
+node --check scripts/smoke.mjs
+node --check scripts/crypto/e2e.mjs
 ```
 
-Headless Rune runs use an offline fixture and do not open the network server or capture the screen.
+Headless Rune runs use an offline fixture and do not open the network server or capture the screen. `cargo test --locked` also runs the encrypted-transport tests and, when Node is installed, checks the committed `web/crypto.js` bundle against an in-process server. After editing `scripts/crypto/src.js` or its pinned noble dependencies, rebuild and test the bundle:
+
+```bash
+cd scripts/crypto
+npm ci
+npm test          # vectors + simulated handshake/records
+npm run build     # regenerates web/crypto.js
+```
 
 Linux X11 integration tests (capture and XTest input) are opt-in so they never touch a real desktop pointer:
 
@@ -192,7 +212,7 @@ cargo run --release --example bench_pipeline        # synthetic full-frame band 
 cargo run --release --example bench_live -- crisp 3 # real capture + WebSocket on an ephemeral port (also balanced / saver)
 ```
 
-Live smoke test (server must be running; read-only, sends no pointer input). Release builds are windowed apps, so start them with `Start-Process` (or from the Start Menu) on Windows and quit from the tray menu afterwards; on Linux start `./target/release/pencilbridge &` and quit from the tray or terminate the process:
+Live smoke test (server must be running; read-only, sends no pointer input; checks the plaintext legacy path and, when advertised, an encrypted PIN handshake with ping/pong). Release builds are windowed apps, so start them with `Start-Process` (or from the Start Menu) on Windows and quit from the tray menu afterwards; on Linux start `./target/release/pencilbridge &` and quit from the tray or terminate the process:
 
 ```powershell
 $env:PENCILBRIDGE_TOKEN = 'TESTAB'
@@ -215,9 +235,10 @@ src/input.rs       portable mouse flags, InputHub state machine, PenTracker
 src/input_{windows,linux,unsupported}.rs  SendInput / XTest / placeholder sinks
 src/scheduler.rs   pen-predicted foveated tile scheduler (PPTD) + tests
 src/stream.rs      TurboJPEG scratch/pool, parallel tile & band encoding, resize, preview, pipeline
-src/server.rs      axum HTTP + WebSocket server, embedded client assets, band capability
-src/protocol.rs    binary Full/Tile/Band packets + JSON message formats
-src/trust.rs       trusted-device token hashes + persistent store
+src/server.rs      axum HTTP + WebSocket server, embedded client assets, band capability, encrypted transport
+src/protocol.rs    binary Full/Tile/Band packets + JSON message + encrypted-handshake formats
+src/crypto.rs      X25519 + HKDF + ChaCha20-Poly1305 records, Argon2id PIN key, device key derivation
+src/trust.rs       trusted-device token hashes + persistent store + encrypted key-id lookup
 src/tls.rs         optional HTTPS listener, local CA/leaf generation, custom PEM loading
 src/dialog.rs      native startup-error message box (Windows)
 examples/bench_pipeline.rs  headless synthetic complete-frame/tile benchmark
@@ -225,8 +246,9 @@ examples/bench_live.rs      headless real-capture WebSocket throughput/memory be
 build.rs           Windows icon/version resource embedding (no-op on other targets)
 pencilbridge.rc    Windows exe icon resource (id 1) + version info
 assets/            icon-source.png (1024 px artwork), icon.ico, icon-256.png, tray-32.rgba
-web/               iPad/browser client: index.html, app.js, style.css, manifest, icons, favicon
+web/               iPad/browser client: index.html, app.js, crypto.js (generated), style.css, manifest, icons, favicon
 docs/              preview.png, icon.png, PROTOCOL.md, PLATFORMS.md
+scripts/crypto/    pinned noble deps, src.js, build.mjs -> web/crypto.js, test.mjs, e2e.mjs, THIRD_PARTY_LICENSES.txt
 scripts/make-icons.py         regenerates every icon from assets/icon-source.png
 scripts/install-start-menu.ps1  Windows Start Menu shortcut
 scripts/allow-firewall.ps1    Windows firewall repair (removes stale Block rules, adds TCP 8770 allow)
@@ -242,7 +264,8 @@ Rune is pre-release and pinned to `c92399f51528be7fd49a7d9937865f9037f44337` wit
 - **Tablet cannot open the page (Windows)** — allow `pencilbridge.exe` through Windows Defender Firewall on Private networks, confirm both devices are on the same subnet and that the Wi-Fi access point does not isolate clients. `http://127.0.0.1:8770/health` works only from the PC itself.
 - **Tablet cannot open the page (Linux)** — check the distribution firewall (for example `sudo ufw status`) and allow TCP 8770 (plus 8771 for HTTPS) from your LAN only; confirm both devices are on the same subnet and that the access point does not isolate clients.
 - **Linux capture error / cannot connect to X11 display** — the Linux backend needs an X11 session or XWayland with `DISPLAY` set. A Wayland-only session is not supported yet; choose an “X11 session” at the login screen or use XWayland. In WSL2, ensure the test uses an X server over TCP as shown above.
-- **“That code was not accepted”** — codes are letters only and the PC restarted with a new random code; enter the code shown in the app (or set `PENCILBRIDGE_TOKEN`). If a trusted device was forgotten on the PC, reconnect with the pairing code to trust it again.
+- **“That code was not accepted”** — codes are letters only and the PC restarted with a new random code; enter the code shown in the app (or set `PENCILBRIDGE_TOKEN`). After several wrong PIN attempts the PC pauses PIN handshakes for a few seconds (the message says how long); QR scans and trusted devices are not paused. If a trusted device was forgotten on the PC, reconnect with the pairing code to trust it again.
+- **Encrypted stream issues** — **Setup → Encrypt stream** is on by default and needs the current PC build (the tablet falls back to plaintext automatically against an older server). If an encrypted connection cannot be established, update the PC or turn **Encrypt stream** off to use the legacy plaintext transport; the PC's Connect card shows **Encrypted** when a client is using it.
 - **HTTPS certificate warning on iPad** — install and fully trust the local CA from `http://<pc-ip>:8770/ca.cer` as described under HTTPS, or set `PENCILBRIDGE_TLS_CERT`/`PENCILBRIDGE_TLS_KEY` to a certificate the iPad already trusts.
 - **Laggy stream** — choose Balanced or Saver, lower tablet zoom to Fit, or improve Wi-Fi signal; the title bar shows live bandwidth. Crisp complete frames are 1080p 4:4:4 JPEGs; Balanced uses less bandwidth and Saver is lightest. With the PC wired to the router and tablet on 5 GHz, static desktop updates are usually one or two tiles (a few KB each).
 - **Capture error (Windows)** — protected DRM surfaces cannot be captured by GDI; choose another display or close the protected window.

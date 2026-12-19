@@ -12,17 +12,24 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::app::{APP_NAME, APP_VERSION, AppShared, token_matches};
+use crate::crypto::{
+    ARGON2_M_COST, ARGON2_P_COST, ARGON2_T_COST, AuthMode, ClientAuth, RecordCipher,
+    ServerHandshake,
+};
 use crate::input::{MouseButton, PointerAction, PointerKind};
 use crate::protocol::{
-    ClientMessage, hello_json, pong_json, trust_error_json, trusted_json, untrusted_json,
+    ClientMessage, crypto_error_json, crypto_hello_json, crypto_ready_json, hello_json, pong_json,
+    trust_error_json, trusted_json, untrusted_json,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
+const CRYPTO_JS: &str = include_str!("../web/crypto.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 const ICON_180: &[u8] = include_bytes!("../web/icon-180.png");
@@ -58,6 +65,21 @@ async fn app_js() -> Response {
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         APP_JS,
+    )
+        .into_response()
+}
+
+async fn crypto_js() -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, NO_STORE),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        CRYPTO_JS,
     )
         .into_response()
 }
@@ -129,6 +151,8 @@ async fn health(State(shared): State<Arc<AppShared>>) -> Json<serde_json::Value>
         "name": APP_NAME,
         "version": APP_VERSION,
         "protocol": 1,
+        "e2e": true,
+        "e2e_protocol": crate::crypto::PROTOCOL_VERSION,
         "stream": { "width": sw, "height": sh },
         "live": shared.live,
         "sleeping": shared.is_sleeping(),
@@ -179,13 +203,46 @@ async fn ca_crt(State(shared): State<Arc<AppShared>>) -> Response {
         .into_response()
 }
 
+type WsSender = SplitSink<WebSocket, Message>;
+type WsReceiver = SplitStream<WebSocket>;
+
+/// How a WebSocket connection carries control messages and stream packets.
+enum Transport {
+    Plain,
+    Encrypted {
+        /// Server -> client records.
+        out: RecordCipher,
+        /// Client -> server records.
+        inp: RecordCipher,
+    },
+}
+
+impl Transport {
+    fn is_encrypted(&self) -> bool {
+        matches!(self, Self::Encrypted { .. })
+    }
+}
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(shared): State<Arc<AppShared>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    // A remembered device token (?d=...) replaces the pairing code. If it was
-    // revoked or invalid, fall back to checking ?k= when supplied.
+    // The updated PWA connects with &v=2 and understands band full-frames;
+    // cached older clients omit it and keep receiving single-JPEG Full frames.
+    let band_ok = query
+        .get("v")
+        .and_then(|v| v.parse::<u32>().ok())
+        .is_some_and(|v| v >= 2);
+    // /ws?e=1: optional app-layer encrypted transport. No credential travels in
+    // the URL; the upgrade is accepted and the handshake authenticates.
+    if query.get("e").map(String::as_str) == Some("1") {
+        return ws.on_upgrade(move |socket| handle_encrypted_socket(socket, shared, band_ok));
+    }
+    // Legacy plaintext transport: a remembered device token (?d=...) replaces
+    // the pairing code. If it was revoked or invalid, fall back to ?k=.
     let trusted_id = query
         .get("d")
         .map(String::as_str)
@@ -201,13 +258,7 @@ async fn ws_handler(
                 .into_response();
         }
     }
-    // The updated PWA connects with &v=2 and understands band full-frames;
-    // cached older clients omit it and keep receiving single-JPEG Full frames.
-    let band_ok = query
-        .get("v")
-        .and_then(|v| v.parse::<u32>().ok())
-        .is_some_and(|v| v >= 2);
-    ws.on_upgrade(move |socket| handle_socket(socket, shared, band_ok, trusted_id))
+    ws.on_upgrade(move |socket| handle_plain_socket(socket, shared, band_ok, trusted_id))
 }
 
 /// Decrements the client count and releases any mouse button this client held.
@@ -215,15 +266,24 @@ struct ClientGuard {
     shared: Arc<AppShared>,
     id: u64,
     band: bool,
+    encrypted: bool,
 }
 
 impl ClientGuard {
-    fn new(shared: Arc<AppShared>, id: u64, band: bool) -> Self {
+    fn new(shared: Arc<AppShared>, id: u64, band: bool, encrypted: bool) -> Self {
         shared.client_connected();
         if band {
             shared.band_clients.fetch_add(1, Ordering::AcqRel);
         }
-        Self { shared, id, band }
+        if encrypted {
+            shared.encrypted_clients.fetch_add(1, Ordering::AcqRel);
+        }
+        Self {
+            shared,
+            id,
+            band,
+            encrypted,
+        }
     }
 }
 
@@ -232,28 +292,370 @@ impl Drop for ClientGuard {
         if self.band {
             self.shared.band_clients.fetch_sub(1, Ordering::AcqRel);
         }
+        if self.encrypted {
+            self.shared.encrypted_clients.fetch_sub(1, Ordering::AcqRel);
+        }
         self.shared.input.client_disconnected(self.id);
         self.shared.client_disconnected();
     }
 }
 
-async fn handle_socket(
+async fn handle_plain_socket(
     socket: WebSocket,
     shared: Arc<AppShared>,
     band_ok: bool,
+    trusted_id: Option<String>,
+) {
+    let (sender, receiver) = socket.split();
+    run_connection(
+        sender,
+        receiver,
+        shared,
+        band_ok,
+        trusted_id,
+        Transport::Plain,
+    )
+    .await;
+}
+
+async fn handle_encrypted_socket(socket: WebSocket, shared: Arc<AppShared>, band_ok: bool) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut shutdown = shared.server_shutdown.subscribe();
+    match encrypted_handshake(&mut sender, &mut receiver, &shared, &mut shutdown).await {
+        Ok((transport, trusted_id)) => {
+            run_connection(sender, receiver, shared, band_ok, trusted_id, transport).await;
+        }
+        Err(reason) => {
+            if reason != "closed" && reason != "shutdown" {
+                let _ = sender.send(Message::Close(None)).await;
+            }
+        }
+    }
+}
+
+async fn next_handshake_text(receiver: &mut WsReceiver) -> Result<String, ()> {
+    loop {
+        match receiver.next().await {
+            Some(Ok(Message::Text(text))) => return Ok(text.as_str().to_owned()),
+            Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
+            Some(Ok(_)) | Some(Err(_)) | None => return Err(()),
+        }
+    }
+}
+
+async fn send_crypto_error(sender: &mut WsSender, code: &str, message: &str) -> String {
+    let _ = sender
+        .send(Message::Text(crypto_error_json(code, message).into()))
+        .await;
+    code.to_owned()
+}
+
+/// Authenticate and key the encrypted WebSocket before registering the client
+/// or subscribing it to the stream.
+async fn encrypted_handshake(
+    sender: &mut WsSender,
+    receiver: &mut WsReceiver,
+    shared: &Arc<AppShared>,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(Transport, Option<String>), String> {
+    let handshake = match ServerHandshake::new() {
+        Ok(handshake) => handshake,
+        Err(e) => {
+            eprintln!("pencilbridge: encrypted handshake setup failed: {e}");
+            return Err(
+                send_crypto_error(sender, "internal", "Encrypted transport unavailable.").await,
+            );
+        }
+    };
+    let hello = crypto_hello_json(
+        &handshake.sid_hex(),
+        &handshake.public_hex(),
+        &hex::encode(shared.pin_salt),
+        ARGON2_M_COST,
+        ARGON2_T_COST,
+        ARGON2_P_COST,
+    );
+    if sender.send(Message::Text(hello.into())).await.is_err() {
+        return Err("closed".to_owned());
+    }
+
+    let auth_text = tokio::select! {
+        _ = tokio::time::sleep(HANDSHAKE_TIMEOUT) => {
+            return Err(send_crypto_error(sender, "timeout", "Encrypted handshake timed out.").await);
+        }
+        _ = shutdown.changed() => {
+            return Err("shutdown".to_owned());
+        }
+        message = next_handshake_text(receiver) => match message {
+            Ok(text) => text,
+            Err(_) => return Err("closed".to_owned()),
+        },
+    };
+
+    let auth: ClientAuth = match serde_json::from_str(&auth_text) {
+        Ok(auth) => auth,
+        Err(_) => {
+            return Err(send_crypto_error(
+                sender,
+                "bad_handshake",
+                "Malformed encrypted handshake.",
+            )
+            .await);
+        }
+    };
+    if auth.kind != "crypto_auth" || auth.v != Some(crate::crypto::PROTOCOL_VERSION) {
+        return Err(
+            send_crypto_error(sender, "bad_handshake", "Unsupported encrypted handshake.").await,
+        );
+    }
+    let mode = match AuthMode::parse(&auth.mode) {
+        Some(mode) => mode,
+        None => {
+            return Err(
+                send_crypto_error(sender, "bad_handshake", "Unknown authentication mode.").await,
+            );
+        }
+    };
+    let client_public = match crate::crypto::decode_hex::<32>(&auth.eph) {
+        Some(key) => key,
+        None => {
+            return Err(
+                send_crypto_error(sender, "bad_handshake", "Malformed handshake key.").await,
+            );
+        }
+    };
+    let proof = match hex::decode(&auth.proof) {
+        Ok(proof) if !proof.is_empty() => proof,
+        _ => {
+            return Err(
+                send_crypto_error(sender, "bad_handshake", "Malformed handshake proof.").await,
+            );
+        }
+    };
+
+    let mut pin_guard = None;
+    let (psk, trusted_id) = match mode {
+        AuthMode::Qr => (shared.qr_psk, None),
+        AuthMode::Device => {
+            let kid = match auth.kid.as_deref().and_then(crate::crypto::decode_hex::<8>) {
+                Some(kid) => kid,
+                None => {
+                    return Err(send_crypto_error(
+                        sender,
+                        "bad_handshake",
+                        "Malformed device handshake.",
+                    )
+                    .await);
+                }
+            };
+            match shared.trust.authenticate_kid(&kid) {
+                Some((device, psk)) => (psk, Some(device.id)),
+                None => {
+                    return Err(send_crypto_error(
+                        sender,
+                        "bad_credential",
+                        "Trusted device not recognised.",
+                    )
+                    .await);
+                }
+            }
+        }
+        AuthMode::Pin => {
+            let guard = match shared.begin_pin_attempt() {
+                Ok(guard) => guard,
+                Err(wait) => {
+                    let message = format!(
+                        "Too many pairing-code attempts. Try again in {} s.",
+                        wait.div_ceil(1000).max(1)
+                    );
+                    return Err(send_crypto_error(sender, "rate_limited", &message).await);
+                }
+            };
+            pin_guard = Some(guard);
+            let shared_psk = shared.clone();
+            match tokio::task::spawn_blocking(move || shared_psk.pin_psk()).await {
+                Ok(Ok(psk)) => (psk, None),
+                _ => {
+                    return Err(send_crypto_error(
+                        sender,
+                        "internal",
+                        "Could not prepare pairing-code verification.",
+                    )
+                    .await);
+                }
+            }
+        }
+    };
+
+    let session = match handshake.finish(&client_public, mode, &psk, &proof) {
+        Ok(session) => session,
+        Err(_) => {
+            if let Some(guard) = pin_guard.take() {
+                let wait = guard.finish(false);
+                if wait > 0 {
+                    let message = format!(
+                        "Pairing code not accepted. Wait {} s before trying again.",
+                        wait.div_ceil(1000).max(1)
+                    );
+                    return Err(send_crypto_error(sender, "bad_credential", &message).await);
+                }
+            }
+            let message = match mode {
+                AuthMode::Pin => "Pairing code not accepted.",
+                AuthMode::Qr => "This invite link has expired. Enter the pairing code instead.",
+                AuthMode::Device => "Trusted device not recognised.",
+            };
+            return Err(send_crypto_error(sender, "bad_credential", message).await);
+        }
+    };
+    if let Some(guard) = pin_guard.take() {
+        guard.finish(true);
+    }
+    let ready = crypto_ready_json(&session.server_proof_hex());
+    if sender.send(Message::Text(ready.into())).await.is_err() {
+        return Err("closed".to_owned());
+    }
+    Ok((
+        Transport::Encrypted {
+            out: session.send,
+            inp: session.recv,
+        },
+        trusted_id,
+    ))
+}
+
+async fn send_text(sender: &mut WsSender, transport: &mut Transport, text: String) -> bool {
+    let message = if transport.is_encrypted() {
+        match transport {
+            Transport::Encrypted { out, .. } => match out.seal(text.as_bytes()) {
+                Ok(record) => Message::Binary(record.into()),
+                Err(_) => return false,
+            },
+            Transport::Plain => unreachable!(),
+        }
+    } else {
+        Message::Text(text.into())
+    };
+    sender.send(message).await.is_ok()
+}
+
+async fn send_packet(
+    sender: &mut WsSender,
+    transport: &mut Transport,
+    packet: &bytes::Bytes,
+) -> bool {
+    match transport {
+        Transport::Plain => sender.send(Message::Binary(packet.clone())).await.is_ok(),
+        Transport::Encrypted { out, .. } => match out.seal(packet) {
+            Ok(record) => sender.send(Message::Binary(record.into())).await.is_ok(),
+            Err(_) => false,
+        },
+    }
+}
+
+async fn handle_client_text(
+    text: &str,
+    sender: &mut WsSender,
+    transport: &mut Transport,
+    shared: &Arc<AppShared>,
+    client_id: u64,
+    trusted_id: &mut Option<String>,
+) -> bool {
+    match serde_json::from_str::<ClientMessage>(text) {
+        Ok(ClientMessage::Ping { t }) => {
+            let reply = pong_json(t, shared.input.enabled(), shared.now_ms());
+            send_text(sender, transport, reply).await
+        }
+        Ok(ClientMessage::Trust { name }) => {
+            if let Some(old_id) = trusted_id.take() {
+                let _ = shared.trust.revoke_id(&old_id);
+            }
+            let reply = match shared.trust.issue(name.as_deref().unwrap_or("")) {
+                Ok(issued) => {
+                    *trusted_id = Some(issued.id.clone());
+                    trusted_json(&issued.id, &issued.token, &issued.name)
+                }
+                Err(e) => {
+                    eprintln!("pencilbridge: could not trust device: {e}");
+                    trust_error_json(&e)
+                }
+            };
+            shared.wake_ui();
+            send_text(sender, transport, reply).await
+        }
+        Ok(ClientMessage::Untrust { token }) => {
+            let token = token.filter(|t| !t.is_empty());
+            let result = match token.as_deref() {
+                Some(tok) => {
+                    *trusted_id = None;
+                    shared.trust.revoke_token(tok)
+                }
+                None => match trusted_id.take() {
+                    Some(id) => shared.trust.revoke_id(&id),
+                    None => Ok(false),
+                },
+            };
+            let reply = match result {
+                Ok(revoked) => untrusted_json(revoked),
+                Err(e) => {
+                    eprintln!("pencilbridge: could not forget device: {e}");
+                    trust_error_json(&e)
+                }
+            };
+            shared.wake_ui();
+            send_text(sender, transport, reply).await
+        }
+        Ok(ClientMessage::Pointer {
+            action,
+            x,
+            y,
+            button,
+            pressure,
+            pointer,
+            ..
+        }) => {
+            if let Some(parsed_action) = PointerAction::parse(&action) {
+                if let Some(monitor) = shared.current_monitor() {
+                    shared.input.handle_pointer(
+                        client_id,
+                        parsed_action,
+                        x,
+                        y,
+                        MouseButton::parse(button.as_deref()),
+                        PointerKind::parse(pointer.as_deref()),
+                        pressure.unwrap_or(0.0),
+                        &monitor,
+                    );
+                }
+            }
+            true
+        }
+        Err(_) => {
+            // Ignore malformed or unknown JSON messages.
+            true
+        }
+    }
+}
+
+async fn run_connection(
+    mut sender: WsSender,
+    mut receiver: WsReceiver,
+    shared: Arc<AppShared>,
+    band_ok: bool,
     mut trusted_id: Option<String>,
+    mut transport: Transport,
 ) {
     let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
     // Subscribe before registering the client so a wake-up frame produced by
     // the capture/encoder threads cannot slip past this receiver.
     let mut stream_rx = shared.stream_tx.subscribe();
-    let _guard = ClientGuard::new(shared.clone(), client_id, band_ok);
-    let (mut sender, mut receiver) = socket.split();
+    let encrypted = transport.is_encrypted();
+    let _guard = ClientGuard::new(shared.clone(), client_id, band_ok, encrypted);
     shared.frames.request_keyframe();
 
     let (sw, sh) = shared.stream_dimensions();
     let hello = hello_json(APP_VERSION, sw, sh, shared.current_monitor_idx());
-    if sender.send(Message::Text(hello.into())).await.is_err() {
+    if !send_text(&mut sender, &mut transport, hello).await {
         return;
     }
 
@@ -298,7 +700,7 @@ async fn handle_socket(
                             }
                             need_full = false;
                         }
-                        if sender.send(Message::Binary(packet.bytes.clone())).await.is_err() {
+                        if !send_packet(&mut sender, &mut transport, &packet.bytes).await {
                             break;
                         }
                     }
@@ -317,81 +719,60 @@ async fn handle_socket(
             incoming = receiver.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        if transport.is_encrypted() {
+                            // Plaintext control messages are not accepted once
+                            // the encrypted transport is established.
+                            let _ = sender.send(Message::Close(None)).await;
+                            break;
+                        }
                         last_seen = tokio::time::Instant::now();
-                        match serde_json::from_str::<ClientMessage>(text.as_str()) {
-                            Ok(ClientMessage::Ping { t }) => {
-                                let reply = pong_json(t, shared.input.enabled(), shared.now_ms());
-                                if sender.send(Message::Text(reply.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(ClientMessage::Trust { name }) => {
-                                if let Some(old_id) = trusted_id.take() {
-                                    let _ = shared.trust.revoke_id(&old_id);
-                                }
-                                let reply = match shared
-                                    .trust
-                                    .issue(name.as_deref().unwrap_or(""))
-                                {
-                                    Ok(issued) => {
-                                        trusted_id = Some(issued.id.clone());
-                                        trusted_json(&issued.id, &issued.token, &issued.name)
-                                    }
-                                    Err(e) => {
-                                        eprintln!("pencilbridge: could not trust device: {e}");
-                                        trust_error_json(&e)
-                                    }
-                                };
-                                shared.wake_ui();
-                                if sender.send(Message::Text(reply.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(ClientMessage::Untrust { token }) => {
-                                let token = token.filter(|t| !t.is_empty());
-                                let result = match token.as_deref() {
-                                    Some(tok) => {
-                                        trusted_id = None;
-                                        shared.trust.revoke_token(tok)
-                                    }
-                                    None => match trusted_id.take() {
-                                        Some(id) => shared.trust.revoke_id(&id),
-                                        None => Ok(false),
-                                    },
-                                };
-                                let reply = match result {
-                                    Ok(revoked) => untrusted_json(revoked),
-                                    Err(e) => {
-                                        eprintln!("pencilbridge: could not forget device: {e}");
-                                        trust_error_json(&e)
-                                    }
-                                };
-                                shared.wake_ui();
-                                if sender.send(Message::Text(reply.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(ClientMessage::Pointer {
-                                action, x, y, button, pressure, pointer, ..
-                            }) => {
-                                if let Some(parsed_action) = PointerAction::parse(&action) {
-                                    if let Some(monitor) = shared.current_monitor() {
-                                        shared.input.handle_pointer(
+                        if !handle_client_text(
+                            text.as_str(),
+                            &mut sender,
+                            &mut transport,
+                            &shared,
+                            client_id,
+                            &mut trusted_id,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        let opened = match &mut transport {
+                            Transport::Encrypted { inp, .. } => Some(inp.open(&bytes)),
+                            Transport::Plain => None,
+                        };
+                        match opened {
+                            Some(Ok(plain)) => {
+                                last_seen = tokio::time::Instant::now();
+                                match std::str::from_utf8(&plain) {
+                                    Ok(text) => {
+                                        if !handle_client_text(
+                                            text,
+                                            &mut sender,
+                                            &mut transport,
+                                            &shared,
                                             client_id,
-                                            parsed_action,
-                                            x,
-                                            y,
-                                            MouseButton::parse(button.as_deref()),
-                                            PointerKind::parse(pointer.as_deref()),
-                                            pressure.unwrap_or(0.0),
-                                            &monitor,
-                                        );
+                                            &mut trusted_id,
+                                        )
+                                        .await
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        let _ = sender.send(Message::Close(None)).await;
+                                        break;
                                     }
                                 }
                             }
-                            Err(_) => {
-                                // Ignore malformed or unknown JSON messages.
+                            Some(Err(_)) => {
+                                let _ = sender.send(Message::Close(None)).await;
+                                break;
                             }
+                            None => last_seen = tokio::time::Instant::now(),
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -415,6 +796,7 @@ pub fn router(shared: Arc<AppShared>) -> Router {
         .route("/", get(index))
         .route("/index.html", get(index))
         .route("/app.js", get(app_js))
+        .route("/crypto.js", get(crypto_js))
         .route("/style.css", get(style_css))
         .route("/manifest.webmanifest", get(manifest))
         .route("/icon-180.png", get(icon_180))
@@ -480,6 +862,7 @@ mod tests {
     use super::*;
     use crate::app::Quality;
     use crate::monitors::MonitorInfo;
+    use sha2::Digest;
     use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -920,5 +1303,346 @@ Connection: close
         server.abort();
         shared.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    type ClientWs = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    fn test_monitors() -> Vec<MonitorInfo> {
+        vec![MonitorInfo {
+            index: 0,
+            device: "TEST".into(),
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 180,
+            primary: true,
+        }]
+    }
+
+    fn encrypted_shared() -> Arc<AppShared> {
+        AppShared::new_live(
+            test_monitors(),
+            "TESTAB".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Balanced,
+            0,
+            false,
+        )
+    }
+
+    async fn spawn_test_server(
+        shared: Arc<AppShared>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_shared = shared.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router(serve_shared)).await.unwrap();
+        });
+        (addr, server)
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !cond() && start.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(cond(), "condition did not become true in time");
+    }
+
+    async fn next_ws(ws: &mut ClientWs) -> WsMessage {
+        tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn next_text(ws: &mut ClientWs) -> String {
+        match next_ws(ws).await {
+            WsMessage::Text(text) => text.to_string(),
+            other => panic!("expected text frame, got {other:?}"),
+        }
+    }
+
+    async fn open_crypto(addr: std::net::SocketAddr, query: &str) -> (ClientWs, String) {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?e=1{query}"))
+            .await
+            .unwrap();
+        let hello = next_text(&mut ws).await;
+        let value: serde_json::Value = serde_json::from_str(&hello).unwrap();
+        assert_eq!(value["type"], "crypto_hello");
+        assert_eq!(value["v"], 1);
+        assert_eq!(value["kdf"]["m"], 19456);
+        assert_eq!(value["kdf"]["t"], 2);
+        assert_eq!(value["kdf"]["p"], 1);
+        (ws, hello)
+    }
+
+    async fn recv_decrypted(
+        ws: &mut ClientWs,
+        session: &mut crate::crypto::TestClientSession,
+    ) -> serde_json::Value {
+        loop {
+            match next_ws(ws).await {
+                WsMessage::Binary(bytes) => {
+                    let plain = session.recv.open(&bytes).unwrap();
+                    return serde_json::from_slice(&plain).unwrap();
+                }
+                WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+                other => panic!("unexpected frame while waiting for record: {other:?}"),
+            }
+        }
+    }
+
+    async fn send_encrypted(
+        ws: &mut ClientWs,
+        session: &mut crate::crypto::TestClientSession,
+        value: serde_json::Value,
+    ) {
+        let record = session.send.seal(value.to_string().as_bytes()).unwrap();
+        ws.send(WsMessage::Binary(record.into())).await.unwrap();
+    }
+
+    async fn connect_qr(
+        addr: std::net::SocketAddr,
+        shared: &Arc<AppShared>,
+    ) -> (ClientWs, crate::crypto::TestClientSession) {
+        let (mut ws, hello) = open_crypto(addr, "&v=2").await;
+        let (auth, pending) =
+            crate::crypto::test_client_auth(&hello, &shared.qr_psk, AuthMode::Qr, None).unwrap();
+        ws.send(WsMessage::Text(auth.into())).await.unwrap();
+        let ready = next_text(&mut ws).await;
+        let session = pending.finish(&ready).unwrap();
+        wait_until(|| shared.clients.load(Ordering::Acquire) == 1).await;
+        (ws, session)
+    }
+
+    async fn bad_pin_attempt(addr: std::net::SocketAddr) -> String {
+        let (mut ws, hello) = open_crypto(addr, "").await;
+        let (auth, _pending) =
+            crate::crypto::test_client_auth(&hello, &[0u8; 32], AuthMode::Pin, None).unwrap();
+        ws.send(WsMessage::Text(auth.into())).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+        assert_eq!(reply["type"], "crypto_error");
+        reply["code"].as_str().unwrap_or("").to_owned()
+    }
+
+    #[tokio::test]
+    async fn encrypted_pin_transport_encrypts_hello_control_and_trust() {
+        let shared = encrypted_shared();
+        let (addr, server) = spawn_test_server(shared.clone()).await;
+        let (mut ws, hello) = open_crypto(addr, "&v=2").await;
+        // The upgrade alone must not register a client or wake the pipeline.
+        assert_eq!(shared.clients.load(Ordering::Acquire), 0);
+        let psk = shared.pin_psk().unwrap();
+        let (auth, pending) =
+            crate::crypto::test_client_auth(&hello, &psk, AuthMode::Pin, None).unwrap();
+        ws.send(WsMessage::Text(auth.into())).await.unwrap();
+        let ready = next_text(&mut ws).await;
+        let mut session = pending.finish(&ready).unwrap();
+        wait_until(|| {
+            shared.clients.load(Ordering::Acquire) == 1
+                && shared.band_clients.load(Ordering::Acquire) == 1
+                && shared.encrypted_clients.load(Ordering::Acquire) == 1
+        })
+        .await;
+
+        // Server hello arrives as an encrypted binary record.
+        let hello_msg = recv_decrypted(&mut ws, &mut session).await;
+        assert_eq!(hello_msg["type"], "hello");
+        assert_eq!(hello_msg["protocol"], 1);
+
+        // Encrypted JSON ping/pong.
+        send_encrypted(
+            &mut ws,
+            &mut session,
+            serde_json::json!({"type": "ping", "t": 1.5}),
+        )
+        .await;
+        let pong = recv_decrypted(&mut ws, &mut session).await;
+        assert_eq!(pong["type"], "pong");
+        assert_eq!(pong["t"], 1.5);
+
+        // Trusted-device issue and revoke over the encrypted transport.
+        send_encrypted(
+            &mut ws,
+            &mut session,
+            serde_json::json!({"type": "trust", "name": "Test iPad"}),
+        )
+        .await;
+        let trusted = recv_decrypted(&mut ws, &mut session).await;
+        assert_eq!(trusted["type"], "trusted");
+        assert_eq!(trusted["name"], "Test iPad");
+        let token = trusted["token"].as_str().unwrap().to_owned();
+        assert_eq!(token.len(), 64);
+        assert_eq!(shared.trust.len(), 1);
+
+        send_encrypted(
+            &mut ws,
+            &mut session,
+            serde_json::json!({"type": "untrust"}),
+        )
+        .await;
+        let untrusted = recv_decrypted(&mut ws, &mut session).await;
+        assert_eq!(untrusted["type"], "untrusted");
+        assert_eq!(untrusted["revoked"], true);
+        assert!(shared.trust.is_empty());
+
+        ws.close(None).await.unwrap();
+        wait_until(|| {
+            shared.clients.load(Ordering::Acquire) == 0
+                && shared.band_clients.load(Ordering::Acquire) == 0
+                && shared.encrypted_clients.load(Ordering::Acquire) == 0
+        })
+        .await;
+        server.abort();
+        shared.shutdown();
+    }
+
+    #[tokio::test]
+    async fn encrypted_qr_and_trusted_device_modes_authenticate() {
+        let shared = encrypted_shared();
+        let (addr, server) = spawn_test_server(shared.clone()).await;
+
+        // A wrong QR key is rejected before registration.
+        let (mut ws, hello) = open_crypto(addr, "").await;
+        let (auth, _pending) =
+            crate::crypto::test_client_auth(&hello, &[0u8; 32], AuthMode::Qr, None).unwrap();
+        ws.send(WsMessage::Text(auth.into())).await.unwrap();
+        let rejected: serde_json::Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+        assert_eq!(rejected["type"], "crypto_error");
+        assert_eq!(rejected["code"], "bad_credential");
+        assert_eq!(shared.clients.load(Ordering::Acquire), 0);
+        drop(ws);
+
+        // Correct QR secret opens the encrypted stream with band support.
+        let (mut ws, mut session) = connect_qr(addr, &shared).await;
+        let hello_msg = recv_decrypted(&mut ws, &mut session).await;
+        assert_eq!(hello_msg["type"], "hello");
+        assert_eq!(shared.band_clients.load(Ordering::Acquire), 1);
+        ws.close(None).await.unwrap();
+        wait_until(|| shared.clients.load(Ordering::Acquire) == 0).await;
+
+        // Trusted device reconnects by derived key id, without its raw token in the URL.
+        let issued = shared.trust.issue("Test iPad").unwrap();
+        let hash: [u8; 32] = sha2::Sha256::digest(issued.token.as_bytes()).into();
+        let psk = crate::crypto::device_psk(&hash);
+        let kid = hex::encode(crate::crypto::device_kid(&hash));
+        let (mut ws, hello) = open_crypto(addr, "").await;
+        let (auth, pending) =
+            crate::crypto::test_client_auth(&hello, &psk, AuthMode::Device, Some(&kid)).unwrap();
+        ws.send(WsMessage::Text(auth.into())).await.unwrap();
+        let ready = next_text(&mut ws).await;
+        let mut session = pending.finish(&ready).unwrap();
+        let hello_msg = recv_decrypted(&mut ws, &mut session).await;
+        assert_eq!(hello_msg["type"], "hello");
+
+        // Omitting the token revokes the trusted device bound to this connection.
+        send_encrypted(
+            &mut ws,
+            &mut session,
+            serde_json::json!({"type": "untrust"}),
+        )
+        .await;
+        let untrusted = recv_decrypted(&mut ws, &mut session).await;
+        assert_eq!(untrusted["type"], "untrusted");
+        assert_eq!(untrusted["revoked"], true);
+        assert!(shared.trust.is_empty());
+        ws.close(None).await.unwrap();
+        wait_until(|| shared.clients.load(Ordering::Acquire) == 0).await;
+
+        server.abort();
+        shared.shutdown();
+    }
+
+    #[tokio::test]
+    async fn encrypted_pin_attempts_are_rate_limited() {
+        let shared = encrypted_shared();
+        let (addr, server) = spawn_test_server(shared.clone()).await;
+        for _ in 0..3 {
+            assert_eq!(bad_pin_attempt(addr).await, "bad_credential");
+        }
+        assert_eq!(bad_pin_attempt(addr).await, "rate_limited");
+        assert_eq!(shared.clients.load(Ordering::Acquire), 0);
+
+        // The global PIN pause does not affect QR or trusted-device handshakes.
+        let (mut ws, mut session) = connect_qr(addr, &shared).await;
+        let hello_msg = recv_decrypted(&mut ws, &mut session).await;
+        assert_eq!(hello_msg["type"], "hello");
+        ws.close(None).await.unwrap();
+        wait_until(|| shared.clients.load(Ordering::Acquire) == 0).await;
+
+        server.abort();
+        shared.shutdown();
+    }
+
+    #[tokio::test]
+    async fn encrypted_transport_rejects_plaintext_and_tampered_records() {
+        let shared = encrypted_shared();
+        let (addr, server) = spawn_test_server(shared.clone()).await;
+
+        // Plaintext input is not accepted after the encrypted handshake.
+        let (mut ws, mut _session) = connect_qr(addr, &shared).await;
+        ws.send(WsMessage::Text(r#"{"type":"ping","t":1.5}"#.into()))
+            .await
+            .unwrap();
+        wait_until(|| shared.clients.load(Ordering::Acquire) == 0).await;
+        drop(ws);
+
+        // A modified ciphertext tag closes the connection.
+        let (mut ws, mut session) = connect_qr(addr, &shared).await;
+        let mut record = session.send.seal(br#"{"type":"ping","t":1.5}"#).unwrap();
+        let last = record.len() - 1;
+        record[last] ^= 0x01;
+        ws.send(WsMessage::Binary(record.into())).await.unwrap();
+        wait_until(|| shared.clients.load(Ordering::Acquire) == 0).await;
+        drop(ws);
+
+        server.abort();
+        shared.shutdown();
+    }
+
+    #[tokio::test]
+    async fn encrypted_transport_interoperates_with_browser_crypto_bundle() {
+        let shared = encrypted_shared();
+        let (addr, server) = spawn_test_server(shared.clone()).await;
+        let ws_base = format!("ws://{addr}");
+        let qr = hex::encode(shared.qr_psk);
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("node")
+                .arg("scripts/crypto/e2e.mjs")
+                .arg(&ws_base)
+                .arg("TESTAB")
+                .arg(&qr)
+                .current_dir(manifest)
+                .output()
+        })
+        .await
+        .unwrap();
+        match output {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !out.status.success() {
+                    panic!("node crypto e2e failed:\n{stdout}\n{stderr}");
+                }
+                assert!(
+                    stdout.contains("\"PASS\"") || stdout.contains("\"SKIPPED\""),
+                    "unexpected node crypto e2e output: {stdout}\n{stderr}"
+                );
+                eprintln!("node crypto e2e: {}", stdout.trim());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping node crypto e2e: node not found");
+            }
+            Err(e) => panic!("could not run node crypto e2e: {e}"),
+        }
+        server.abort();
+        shared.shutdown();
     }
 }

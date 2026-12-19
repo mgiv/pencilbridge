@@ -162,6 +162,24 @@ impl TrustedStore {
         Some(inner.devices[idx].clone())
     }
 
+    /// Authenticate an encrypted transport by its non-reversible device key
+    /// id. Returns the device record and the pre-shared key derived from its
+    /// stored token hash; the raw token never leaves the browser.
+    pub fn authenticate_kid(&self, kid: &[u8; 8]) -> Option<(TrustedDevice, [u8; 32])> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = inner.devices.iter().position(|d| {
+            device_hash_bytes(&d.hash)
+                .is_some_and(|hash| constant_time_eq(&crate::crypto::device_kid(&hash), kid))
+        })?;
+        inner.devices[idx].last_seen_ms = now_ms();
+        if let Err(e) = persist(inner.file.as_deref(), &inner.devices) {
+            eprintln!("PencilBridge: could not save trusted devices: {e}");
+        }
+        let device = inner.devices[idx].clone();
+        let hash = device_hash_bytes(&device.hash)?;
+        Some((device, crate::crypto::device_psk(&hash)))
+    }
+
     /// Forget the device that owns the device token. Returns whether it was found.
     pub fn revoke_token(&self, token: &str) -> Result<bool, String> {
         let token = token.trim().to_ascii_lowercase();
@@ -274,6 +292,11 @@ fn sanitize_name(name: &str) -> String {
 
 fn hash_token(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn device_hash_bytes(hash: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(hash).ok()?;
+    bytes.try_into().ok()
 }
 
 fn random_device_token() -> String {

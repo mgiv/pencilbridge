@@ -274,6 +274,8 @@ pub struct StatsSnapshot {
     pub last_tick_full: bool,
     pub last_packet_ms: u64,
     pub clients: u32,
+    /// Connected clients using the optional app-layer encrypted transport.
+    pub encrypted_clients: u32,
     pub trusted_count: usize,
     pub capture_status: String,
     pub capture_error: Option<String>,
@@ -313,11 +315,20 @@ pub struct AppShared {
     pub last_tick_full: AtomicBool,
     pub last_packet_ms: AtomicU64,
     pub clients: AtomicU32,
+    /// Connected clients on the app-layer encrypted transport (ws?e=1).
+    pub encrypted_clients: AtomicU32,
     /// Connected WebSocket clients that advertised band-frame support (ws v=2).
     pub band_clients: AtomicU32,
     pub next_client_id: AtomicU64,
     /// Devices allowed to reconnect without the pairing code.
     pub trust: TrustedStore,
+    /// Random 256-bit pre-shared secret embedded in the QR invite fragment
+    /// for encrypted QR handshakes (rotated on every live start).
+    pub qr_psk: [u8; 32],
+    /// Per-start public salt for Argon2id derivation of manually typed codes.
+    pub pin_salt: [u8; 16],
+    pin_psk: OnceLock<Result<[u8; 32], String>>,
+    pin_throttle: Mutex<PinThrottle>,
     /// Local CA certificate served at /ca.cer and /ca.crt when built-in HTTPS is enabled.
     pub ca_cert_der: OnceLock<Vec<u8>>,
     pub ca_cert_pem: OnceLock<String>,
@@ -358,6 +369,51 @@ fn now_ms_from(started: Instant) -> u64 {
     started.elapsed().as_millis() as u64
 }
 
+const PIN_FREE_ATTEMPTS: u32 = 3;
+const PIN_BASE_BLOCK_MS: u64 = 2_000;
+const PIN_MAX_BLOCK_MS: u64 = 60_000;
+
+/// Consecutive failed pairing-code handshakes trigger an escalating global
+/// pause on PIN-mode attempts (QR and trusted devices are unaffected). Only
+/// one PIN handshake may be proven at a time so concurrent guesses cannot
+/// race past the failure counter.
+#[derive(Default)]
+struct PinThrottle {
+    failures: u32,
+    blocked_until_ms: u64,
+    in_flight: bool,
+}
+
+/// Holds the single PIN-handshake slot. Dropping it without `finish` (for
+/// example when the socket vanished before a verdict) releases the slot without
+/// changing the failure count.
+pub struct PinAttemptGuard<'a> {
+    shared: &'a AppShared,
+    active: bool,
+}
+
+impl PinAttemptGuard<'_> {
+    /// Release the slot and record success or failure; returns the pause (ms)
+    /// triggered by this failure, or 0.
+    pub fn finish(mut self, success: bool) -> u64 {
+        self.active = false;
+        self.shared.complete_pin_attempt(success)
+    }
+}
+
+impl Drop for PinAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut throttle = self
+                .shared
+                .pin_throttle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            throttle.in_flight = false;
+        }
+    }
+}
+
 impl AppShared {
     fn base(
         live: bool,
@@ -374,7 +430,19 @@ impl AppShared {
         let (server_shutdown, _) = watch::channel(false);
         let scheme = if https { "https" } else { "http" };
         let base_url = format!("{scheme}://{lan_ip}:{port}");
-        let invite_url = format!("{base_url}/?k={token}");
+        // Secrets travel in the URL fragment so browsers never send them in
+        // the HTTP request; live QR secrets and PIN salts rotate per start.
+        let qr_psk = if live {
+            crate::crypto::random_secret()
+        } else {
+            [0x42; 32]
+        };
+        let pin_salt = if live {
+            crate::crypto::random_salt()
+        } else {
+            [0x24; 16]
+        };
+        let invite_url = format!("{base_url}/#k={token}&s={}", hex::encode(qr_psk));
         let monitor_idx = if monitors.is_empty() {
             0
         } else {
@@ -404,6 +472,7 @@ impl AppShared {
             last_tick_full: AtomicBool::new(false),
             last_packet_ms: AtomicU64::new(0),
             clients: AtomicU32::new(0),
+            encrypted_clients: AtomicU32::new(0),
             band_clients: AtomicU32::new(0),
             next_client_id: AtomicU64::new(1),
             capture_status: Mutex::new(if live {
@@ -424,6 +493,10 @@ impl AppShared {
             runtime: Mutex::new(None),
             threads: Mutex::new(Vec::new()),
             trust: TrustedStore::memory(),
+            qr_psk,
+            pin_salt,
+            pin_psk: OnceLock::new(),
+            pin_throttle: Mutex::new(PinThrottle::default()),
             ca_cert_der: OnceLock::new(),
             ca_cert_pem: OnceLock::new(),
             power_lock: Mutex::new(()),
@@ -448,6 +521,7 @@ impl AppShared {
         let preview = demo_preview();
         *shared.preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(preview));
         shared.clients.store(1, Ordering::Relaxed);
+        shared.encrypted_clients.store(1, Ordering::Relaxed);
         shared.bandwidth_kbps.store(6800, Ordering::Relaxed);
         shared.capture_fps_x10.store(285, Ordering::Relaxed);
         shared.stream_fps_x10.store(300, Ordering::Relaxed);
@@ -508,6 +582,50 @@ impl AppShared {
             input_enabled,
             true,
         ))
+    }
+
+    /// Cached Argon2id pre-shared key for the configured pairing code.
+    pub fn pin_psk(&self) -> Result<[u8; 32], String> {
+        self.pin_psk
+            .get_or_init(|| crate::crypto::derive_pin_psk(&self.token, &self.pin_salt))
+            .clone()
+    }
+
+    /// Reserve the single PIN-handshake slot. Returns the remaining pause in
+    /// milliseconds when blocked by failures or another in-flight attempt.
+    pub fn begin_pin_attempt(&self) -> Result<PinAttemptGuard<'_>, u64> {
+        let now = self.now_ms();
+        let mut throttle = self.pin_throttle.lock().unwrap_or_else(|e| e.into_inner());
+        if now < throttle.blocked_until_ms {
+            return Err(throttle.blocked_until_ms - now);
+        }
+        if throttle.in_flight {
+            return Err(1_000);
+        }
+        throttle.in_flight = true;
+        Ok(PinAttemptGuard {
+            shared: self,
+            active: true,
+        })
+    }
+
+    fn complete_pin_attempt(&self, success: bool) -> u64 {
+        let now = self.now_ms();
+        let mut throttle = self.pin_throttle.lock().unwrap_or_else(|e| e.into_inner());
+        throttle.in_flight = false;
+        if success {
+            throttle.failures = 0;
+            throttle.blocked_until_ms = 0;
+            return 0;
+        }
+        throttle.failures = throttle.failures.saturating_add(1);
+        if throttle.failures < PIN_FREE_ATTEMPTS {
+            return 0;
+        }
+        let exponent = (throttle.failures - PIN_FREE_ATTEMPTS).min(5);
+        let wait = (PIN_BASE_BLOCK_MS << exponent).min(PIN_MAX_BLOCK_MS);
+        throttle.blocked_until_ms = now.saturating_add(wait);
+        wait
     }
 
     /// Publish the built-in local CA for the /ca.cer and /ca.crt endpoints.
@@ -842,6 +960,7 @@ impl AppShared {
             last_tick_full: self.last_tick_full.load(Ordering::Relaxed),
             last_packet_ms: last_packet,
             clients: self.clients.load(Ordering::Relaxed),
+            encrypted_clients: self.encrypted_clients.load(Ordering::Relaxed),
             trusted_count: self.trust.len(),
             capture_status: self
                 .capture_status
@@ -1271,7 +1390,58 @@ mod tests {
         assert_eq!(snap.stream_width, 1280);
         assert_eq!(shared.lan_ip, DEMO_LAN_IP);
         assert!(shared.invite_url.contains(DEMO_TOKEN));
-        assert!(shared.invite_url.starts_with("http://192.0.2.10:8770/"));
+        assert!(
+            shared
+                .invite_url
+                .starts_with("http://192.0.2.10:8770/#k=KPMWQX&s=")
+        );
+        assert_eq!(shared.invite_url.rsplit("&s=").next().unwrap().len(), 64);
+        assert!(!shared.invite_url.contains("?k="));
+        shared.shutdown();
+    }
+
+    #[test]
+    fn live_invite_uses_fragment_and_pin_attempts_are_serialized_and_throttled() {
+        let shared = AppShared::new_live(
+            vec![MonitorInfo {
+                index: 0,
+                device: "TEST".into(),
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+                primary: true,
+            }],
+            "TESTAB".into(),
+            8770,
+            "127.0.0.1".into(),
+            Quality::Balanced,
+            0,
+            true,
+        );
+        assert!(
+            shared
+                .invite_url
+                .starts_with("http://127.0.0.1:8770/#k=TESTAB&s=")
+        );
+        assert_eq!(
+            shared.invite_url.rsplit("&s=").next().unwrap(),
+            hex::encode(shared.qr_psk)
+        );
+        let first = shared.begin_pin_attempt().unwrap();
+        let busy = match shared.begin_pin_attempt() {
+            Ok(_) => panic!("a second concurrent PIN attempt must wait"),
+            Err(ms) => ms,
+        };
+        assert_eq!(busy, 1_000);
+        assert_eq!(first.finish(false), 0);
+        assert_eq!(shared.begin_pin_attempt().unwrap().finish(false), 0);
+        assert_eq!(shared.begin_pin_attempt().unwrap().finish(false), 2_000);
+        let blocked = match shared.begin_pin_attempt() {
+            Ok(_) => panic!("failed PIN attempts should trigger a pause"),
+            Err(ms) => ms,
+        };
+        assert!(blocked > 0 && blocked <= 2_000);
         shared.shutdown();
     }
 }

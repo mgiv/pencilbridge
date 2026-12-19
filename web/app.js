@@ -5,12 +5,14 @@
   const TOKEN_KEY = 'pencilbridge.token';
   const DEVICE_KEY = 'pencilbridge.device';
   const SETTINGS_KEY = 'pencilbridge.settings';
+  const QR_KEY = 'pencilbridge.qr';
   const MIN_ZOOM = 1;
   const MAX_ZOOM = 4;
   const ZOOM_STEP = 1.3;
   const HOVER_MIN_INTERVAL_MS = 12;
 
   const $ = (id) => document.getElementById(id);
+  const utf8Decoder = new TextDecoder();
   const els = {
     app: $('app'), stage: $('stage'), viewport: $('viewport'), canvas: $('screen'),
     emptyHint: $('emptyHint'), emptyHintText: $('emptyHintText'), ring: $('ring'),
@@ -20,7 +22,8 @@
     connect: $('connect'), connectForm: $('connectForm'), codeInput: $('codeInput'), connectError: $('connectError'), connectBtn: $('connectBtn'),
     reconnect: $('reconnect'), reconnectTitle: $('reconnectTitle'), reconnectDetail: $('reconnectDetail'), retryBtn: $('retryBtn'), changeCodeBtn: $('changeCodeBtn'),
     settingsBackdrop: $('settingsBackdrop'), settingsSheet: $('settingsSheet'), closeSettings: $('closeSettings'), doneSettings: $('doneSettings'),
-    optTouch: $('optTouch'), optHover: $('optHover'), optRing: $('optRing'), optStats: $('optStats'), optTrust: $('optTrust'), trustDesc: $('trustDesc'), disconnectBtn: $('disconnectBtn'),
+    optTouch: $('optTouch'), optHover: $('optHover'), optRing: $('optRing'), optStats: $('optStats'), optTrust: $('optTrust'), trustDesc: $('trustDesc'),
+    optEncrypt: $('optEncrypt'), encryptDesc: $('encryptDesc'), connectFineprint: $('connectFineprint'), disconnectBtn: $('disconnectBtn'),
     toast: $('toast'),
   };
   const toolButtons = Array.from(document.querySelectorAll('.tool[data-tool]'));
@@ -31,7 +34,10 @@
     trusted: false,
     trustPending: false,
     preferCodeOnce: false,
+    qrSecret: '',
     ws: null,
+    crypto: null,
+    encryptedActive: false,
     connected: false,
     connecting: false,
     hasEverConnected: false,
@@ -73,7 +79,7 @@
     pointerSeq: 0,
     lastPauseToastAt: 0,
 
-    settings: { touchDraws: false, hoverCursor: true, showRing: true, showStats: false },
+    settings: { touchDraws: false, hoverCursor: true, showRing: true, showStats: false, encryptStream: true },
     stats: { windowStart: performance.now(), windowCount: 0, windowBytes: 0, pps: 0, mbps: 0, full: 0, tiles: 0, lastPacketAt: 0 },
     toastTimer: 0,
     sheetOpen: false,
@@ -90,8 +96,21 @@
   function storageRemove(key) {
     try { localStorage.removeItem(key); } catch (_) {}
   }
+  function sessionGet(key) {
+    try { return sessionStorage.getItem(key); } catch (_) { return null; }
+  }
+  function sessionSet(key, value) {
+    try { sessionStorage.setItem(key, value); } catch (_) {}
+  }
+  function sessionRemove(key) {
+    try { sessionStorage.removeItem(key); } catch (_) {}
+  }
   function normalizeCode(value) {
     return String(value || '').toUpperCase().replace(/[^A-Z]/g, '');
+  }
+  function normalizeSecret(value) {
+    const clean = String(value || '').trim().toLowerCase();
+    return /^[0-9a-f]{64}$/.test(clean) ? clean : '';
   }
   function normalizeDeviceToken(value) {
     return String(value || '').trim().toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 64);
@@ -121,6 +140,25 @@
     applyRing();
     refreshHud();
     applyTrustUi();
+    applyEncryptUi();
+  }
+  function applyEncryptUi() {
+    if (!els.optEncrypt) return;
+    const on = !!state.settings.encryptStream;
+    els.optEncrypt.setAttribute('aria-checked', String(on));
+    els.optEncrypt.setAttribute('aria-busy', String(state.connecting));
+    if (els.encryptDesc) {
+      els.encryptDesc.textContent = !on
+        ? 'Plain connection: video and input are unencrypted on your Wi-Fi.'
+        : state.connected && state.encryptedActive
+          ? 'Encrypting video, input and control (X25519 + ChaCha20-Poly1305).'
+          : 'Encrypt video, input and pairing over plain HTTP.';
+    }
+    if (els.connectFineprint) {
+      els.connectFineprint.textContent = on
+        ? 'Use the same Wi-Fi as your PC. Video, input and pairing stay encrypted on your local network.'
+        : 'Use the same Wi-Fi as your PC. Plain connection: video and input are unencrypted on your local network.';
+    }
   }
   function applyTrustUi() {
     if (!els.optTrust) return;
@@ -141,6 +179,14 @@
     if (name === 'hoverCursor' && !state.settings.hoverCursor) clearHoverQueue();
     saveSettings();
     applySettingsUi();
+    if (name === 'encryptStream' && (state.connected || state.connecting || state.ws)) {
+      const wasConnected = state.connected;
+      abortSocket();
+      if (wasConnected) closeSettings();
+      state.retryDelay = 1000;
+      if (state.token || state.deviceToken) attemptConnect();
+      else showConnect('', '');
+    }
   }
 
   // ---------- status, overlay, toast ----------
@@ -485,12 +531,112 @@
 
   // ---------- connection ----------
 
-  function wsUrl(code, deviceToken) {
+  function wsUrl(code, deviceToken, encrypted) {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    if (encrypted) return proto + '//' + location.host + '/ws?e=1&v=2';
     const query = deviceToken
       ? 'd=' + encodeURIComponent(deviceToken)
       : 'k=' + encodeURIComponent(code);
     return proto + '//' + location.host + '/ws?' + query + '&v=2';
+  }
+
+  function cryptoLib() {
+    return (typeof window !== 'undefined' && window.PencilBridgeCrypto) || null;
+  }
+
+  function sendSocketJson(value) {
+    const ws = state.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    try {
+      if (state.crypto) ws.send(state.crypto.encryptText(text));
+      else ws.send(text);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function arrayBufferFromBytes(bytes) {
+    if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) return bytes.buffer;
+    return bytes.slice().buffer;
+  }
+
+  function clearQrSecret() {
+    state.qrSecret = '';
+    sessionRemove(QR_KEY);
+  }
+
+  async function buildCryptoAuth(hello, auth) {
+    const lib = cryptoLib();
+    if (!lib) throw new Error('encrypted transport unavailable');
+    const info = lib.validateHello(hello);
+    let mode;
+    let options;
+    if (auth.kind === 'device') {
+      mode = 'device';
+      const keys = lib.deviceKeys(auth.value);
+      options = { mode, psk: keys.psk, kid: keys.kid };
+    } else if (state.qrSecret) {
+      mode = 'qr';
+      options = { mode, psk: lib.qrKey(state.qrSecret) };
+    } else {
+      mode = 'pin';
+      const psk = await lib.derivePinKey(auth.value, lib.bytesToHex(info.salt));
+      options = { mode, psk };
+    }
+    return { mode, pending: lib.createClientAuth(hello, options) };
+  }
+
+  function closeQuietly(ws) {
+    try { ws.close(); } catch (_) {}
+  }
+
+  function handleCryptoHello(conn, ws, auth, hello) {
+    if (conn.handshakeStarted || conn.session) return;
+    conn.handshakeStarted = true;
+    buildCryptoAuth(hello, auth).then(({ mode, pending }) => {
+      if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      conn.mode = mode;
+      conn.pending = pending;
+      try {
+        ws.send(JSON.stringify(pending.auth));
+      } catch (_) {
+        conn.cryptoError = { code: 'send_failed', message: 'Could not start the encrypted connection.' };
+        closeQuietly(ws);
+      }
+    }).catch(() => {
+      if (state.ws !== ws) return;
+      conn.cryptoError = { code: 'client_handshake_failed', message: 'Could not start the encrypted connection.' };
+      closeQuietly(ws);
+    });
+  }
+
+  function handleCryptoText(conn, ws, auth, text) {
+    let msg;
+    try { msg = JSON.parse(text); } catch (_) { return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'crypto_hello') {
+      handleCryptoHello(conn, ws, auth, msg);
+    } else if (msg.type === 'crypto_ready') {
+      if (!conn.pending || conn.session) return;
+      try {
+        conn.session = conn.pending.finish(msg);
+      } catch (_) {
+        conn.cryptoError = { code: 'bad_server_proof', message: 'The PC could not be verified.' };
+        closeQuietly(ws);
+        return;
+      }
+      if (conn.cryptoTimer) { clearTimeout(conn.cryptoTimer); conn.cryptoTimer = 0; }
+      conn.wasConnected = true;
+      onConnected(ws, auth, conn.session);
+    } else if (msg.type === 'crypto_error') {
+      conn.cryptoError = {
+        code: String(msg.code || ''),
+        message: String(msg.message || ''),
+      };
+      closeQuietly(ws);
+    }
   }
 
   function deviceName() {
@@ -521,23 +667,23 @@
       : { type: 'trust', name: deviceName() };
     state.trustPending = true;
     applyTrustUi();
-    try {
-      state.ws.send(JSON.stringify(payload));
-    } catch (_) {
+    if (!sendSocketJson(payload)) {
       state.trustPending = false;
       applyTrustUi();
       toast('Could not update trusted device.');
     }
   }
 
-  async function probeHealth() {
+  async function fetchHealth() {
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), 2500) : 0;
     try {
       const res = await fetch('/health', { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
-      return res.ok;
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      return data && data.ok ? data : null;
     } catch (_) {
-      return false;
+      return null;
     } finally {
       clearTimeout(timer);
     }
@@ -558,6 +704,8 @@
     }
     const ws = state.ws;
     state.ws = null;
+    state.crypto = null;
+    state.encryptedActive = false;
     state.attemptId += 1;
     state.connected = false;
     state.connecting = false;
@@ -570,6 +718,7 @@
     }
     resetInputState();
     updateEmptyHint();
+    applyEncryptUi();
     updateStatus();
   }
 
@@ -588,12 +737,14 @@
     } else {
       showReconnect('Connecting…', 'Looking for PencilBridge on your PC.', { retry: true, busy: true });
     }
+    applyEncryptUi();
     updateStatus();
 
-    const healthy = await probeHealth();
+    const health = await fetchHealth();
     if (attemptId !== state.attemptId) return;
-    if (!healthy) {
+    if (!health) {
       state.connecting = false;
+      applyEncryptUi();
       if (!els.connect.hidden) {
         setConnectBusy(false);
         els.connectError.textContent = 'Cannot reach PencilBridge. Check that it is open on your PC and that both devices are on the same Wi-Fi.';
@@ -608,11 +759,17 @@
 
     const auth = { kind: useDevice ? 'device' : 'code', value: credential };
     state.preferCodeOnce = false;
+    const useEncrypted = !!state.settings.encryptStream && health.e2e === true && !!cryptoLib();
     let ws;
     try {
-      ws = new WebSocket(wsUrl(auth.kind === 'code' ? auth.value : '', auth.kind === 'device' ? auth.value : ''));
+      ws = new WebSocket(wsUrl(
+        auth.kind === 'code' ? auth.value : '',
+        auth.kind === 'device' ? auth.value : '',
+        useEncrypted,
+      ));
     } catch (_) {
       state.connecting = false;
+      applyEncryptUi();
       if (!els.connect.hidden) {
         setConnectBusy(false);
         els.connectError.textContent = 'Could not open the connection. Check the address and try again.';
@@ -625,33 +782,68 @@
     }
     ws.binaryType = 'arraybuffer';
     state.ws = ws;
+    const conn = {
+      ws, auth, useEncrypted, wasConnected: false,
+      handshakeStarted: false, pending: null, session: null, mode: '', cryptoError: null, cryptoTimer: 0,
+    };
     let opened = false;
     const handshakeTimer = setTimeout(() => {
-      if (state.ws === ws && !opened) { try { ws.close(); } catch (_) {} }
+      if (state.ws === ws && !opened) closeQuietly(ws);
     }, 5000);
 
     ws.onopen = () => {
       if (state.ws !== ws) return;
       opened = true;
       clearTimeout(handshakeTimer);
-      onConnected(ws, auth);
+      if (conn.useEncrypted) {
+        conn.cryptoTimer = setTimeout(() => {
+          if (state.ws === ws && !conn.session) closeQuietly(ws);
+        }, 20000);
+      } else {
+        conn.wasConnected = true;
+        onConnected(ws, auth, null);
+      }
     };
     ws.onmessage = (ev) => {
       if (state.ws !== ws) return;
+      if (conn.useEncrypted) {
+        if (typeof ev.data === 'string') {
+          if (!conn.session) handleCryptoText(conn, ws, auth, ev.data);
+          return;
+        }
+        if (!conn.session) return;
+        let plain;
+        try {
+          const bytes = ev.data instanceof ArrayBuffer
+            ? new Uint8Array(ev.data)
+            : new Uint8Array(ev.data.buffer || ev.data);
+          plain = conn.session.decrypt(bytes);
+        } catch (_) {
+          closeQuietly(ws);
+          return;
+        }
+        if (plain.length && plain[0] === 0x7B) handleTextMessage(utf8Decoder.decode(plain));
+        else enqueuePacket(arrayBufferFromBytes(plain));
+        return;
+      }
       if (typeof ev.data === 'string') handleTextMessage(ev.data);
       else if (ev.data instanceof ArrayBuffer) enqueuePacket(ev.data);
     };
     ws.onerror = () => {};
     ws.onclose = () => {
       clearTimeout(handshakeTimer);
+      if (conn.cryptoTimer) { clearTimeout(conn.cryptoTimer); conn.cryptoTimer = 0; }
       if (state.ws !== ws) return;
-      handleSocketClosed(opened, auth);
+      handleSocketClosed(conn);
     };
   }
 
-  function handleSocketClosed(opened, auth) {
-    const wasConnected = state.connected;
+  function handleSocketClosed(conn) {
+    const auth = conn.auth;
+    const wasConnected = conn.wasConnected;
     state.ws = null;
+    state.crypto = null;
+    state.encryptedActive = false;
     state.connected = false;
     state.connecting = false;
     state.session += 1;
@@ -660,20 +852,75 @@
     stopPing();
     resetInputState();
     updateEmptyHint();
+    applyEncryptUi();
     updateStatus();
 
-    if (opened || wasConnected) {
+    if (wasConnected) {
       showReconnect('Connection lost', 'Reconnecting to your PC…', { retry: true });
       state.retryDelay = 1000;
       scheduleRetry(1000);
       return;
     }
 
-    // The WebSocket never opened. A quick health check tells a rejected code
-    // apart from the PC going offline between the probe and the upgrade.
-    probeHealth().then((healthy) => {
+    const err = conn.cryptoError;
+    if (conn.useEncrypted) {
+      if (err && err.code === 'bad_credential') {
+        if (conn.mode === 'qr') {
+          clearQrSecret();
+          if (state.token) {
+            state.retryDelay = 1000;
+            attemptConnect();
+          } else {
+            showConnect('', 'This invite link has expired. Enter the pairing code shown in PencilBridge on your PC.', true);
+            updateStatus();
+          }
+          return;
+        }
+        if (conn.mode === 'device' || auth.kind === 'device') {
+          storageRemove(DEVICE_KEY);
+          state.deviceToken = '';
+          state.trusted = false;
+          state.trustPending = false;
+          applyTrustUi();
+          if (state.token) {
+            state.preferCodeOnce = true;
+            state.retryDelay = 1000;
+            attemptConnect();
+            return;
+          }
+          showConnect('', 'This device is no longer trusted. Enter the pairing code shown in PencilBridge on your PC.', true);
+          updateStatus();
+          return;
+        }
+        storageRemove(TOKEN_KEY);
+        state.token = auth.value || state.token;
+        showConnect(state.token, err.message || 'That code was not accepted. Enter the code shown in PencilBridge on your PC.', true);
+        updateStatus();
+        return;
+      }
+      if (err && err.code === 'rate_limited') {
+        showReconnect('Too many attempts', err.message || 'Wait a few seconds and try again.', { retry: true });
+        state.retryDelay = 3000;
+        scheduleRetry(3000);
+        return;
+      }
+      if (err) {
+        showReconnect('Encrypted connection failed', err.message || 'Retrying automatically…', { retry: true });
+        state.retryDelay = 1500;
+        scheduleRetry(1500);
+        return;
+      }
+      showReconnect('Connection lost', 'Reconnecting to your PC…', { retry: true });
+      state.retryDelay = 1000;
+      scheduleRetry(1000);
+      return;
+    }
+
+    // The plaintext WebSocket never opened. A quick health check tells a
+    // rejected code apart from the PC going offline between probe and upgrade.
+    fetchHealth().then((health) => {
       if (state.ws || state.connecting) return;
-      if (!healthy) {
+      if (!health) {
         showReconnect('Waiting for your PC', 'Open PencilBridge on your computer and keep this screen nearby. Retrying automatically…', { retry: true });
         state.retryDelay = Math.min(Math.max(state.retryDelay, 1000) * 1.4, 3000);
         scheduleRetry(state.retryDelay);
@@ -702,7 +949,7 @@
     });
   }
 
-  function onConnected(ws, auth) {
+  function onConnected(ws, auth, session) {
     state.connected = true;
     state.connecting = false;
     state.retryDelay = 1000;
@@ -711,6 +958,8 @@
     state.rtt = null;
     state.inputEnabled = true;
     state.hasEverConnected = true;
+    state.crypto = session || null;
+    state.encryptedActive = !!session;
     if (auth.kind === 'code') {
       storageSet(TOKEN_KEY, auth.value);
       state.trusted = !!state.deviceToken;
@@ -719,6 +968,7 @@
     }
     state.trustPending = false;
     applyTrustUi();
+    applyEncryptUi();
     els.connect.hidden = true;
     els.reconnect.hidden = true;
     setConnectBusy(false);
@@ -773,8 +1023,7 @@
   }
 
   function sendPing() {
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-    try { state.ws.send(JSON.stringify({ type: 'ping', t: performance.now() })); } catch (_) {}
+    sendSocketJson({ type: 'ping', t: performance.now() });
   }
   function startPing() {
     stopPing();
@@ -845,7 +1094,7 @@
       type: 'pointer', action, x, y, button: button || state.tool,
       pressure: p, pointer: pointerType || 'unknown', seq: state.pointerSeq,
     };
-    try { state.ws.send(JSON.stringify(msg)); } catch (_) {}
+    sendSocketJson(msg);
   }
   function buttonForEvent(ev, fallback) {
     if (ev && ev.pointerType === 'pen' && (ev.button === 5 || (typeof ev.buttons === 'number' && (ev.buttons & 32)))) return 'right';
@@ -1157,9 +1406,10 @@
 
   // ---------- token parsing & init events ----------
 
-  function readTokenFromUrl() {
+  function parseUrlCredentials() {
     try {
       const url = new URL(location.href);
+      let changed = false;
       const raw = url.searchParams.get('k');
       if (raw) {
         const token = normalizeCode(raw).slice(0, 12);
@@ -1168,9 +1418,36 @@
           storageSet(TOKEN_KEY, token);
         }
         url.searchParams.delete('k');
-        history.replaceState(null, '', url.pathname + (url.search ? url.search : '') + url.hash);
+        changed = true;
+      }
+      if (url.hash) {
+        const params = new URLSearchParams(url.hash.replace(/^#/, ''));
+        const hashCode = params.get('k');
+        if (hashCode) {
+          const token = normalizeCode(hashCode).slice(0, 12);
+          if (token) {
+            state.token = token;
+            storageSet(TOKEN_KEY, token);
+          }
+        }
+        const secret = normalizeSecret(params.get('s'));
+        if (secret) {
+          state.qrSecret = secret;
+          sessionSet(QR_KEY, secret);
+        }
+        url.hash = '';
+        changed = true;
+      }
+      if (changed) {
+        history.replaceState(null, '', url.pathname + (url.search ? url.search : ''));
       }
     } catch (_) {}
+  }
+  function loadStoredQr() {
+    if (state.qrSecret) return;
+    const stored = normalizeSecret(sessionGet(QR_KEY) || '');
+    if (stored) state.qrSecret = stored;
+    else sessionRemove(QR_KEY);
   }
   function loadStoredToken() {
     if (state.token) return;
@@ -1248,7 +1525,7 @@
     });
 
     els.optTrust.addEventListener('click', toggleTrust);
-    const switchMap = { optTouch: 'touchDraws', optHover: 'hoverCursor', optRing: 'showRing', optStats: 'showStats' };
+    const switchMap = { optTouch: 'touchDraws', optHover: 'hoverCursor', optRing: 'showRing', optStats: 'showStats', optEncrypt: 'encryptStream' };
     for (const id of Object.keys(switchMap)) {
       const el = els[id];
       if (el) el.addEventListener('click', () => toggleSetting(switchMap[id]));
@@ -1314,10 +1591,12 @@
     updateEmptyHint();
     updateStatus();
     setInterval(refreshHud, 500);
-    readTokenFromUrl();
+    parseUrlCredentials();
     loadStoredToken();
+    loadStoredQr();
     loadStoredDevice();
     applyTrustUi();
+    applyEncryptUi();
     if (state.token || state.deviceToken) {
       attemptConnect();
     } else {

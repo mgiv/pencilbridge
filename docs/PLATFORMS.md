@@ -19,14 +19,18 @@ capture and mouse input.
 | X11 integration tests | — | Opt-in via `PENCILBRIDGE_X11_TESTS=1` on an isolated Xvfb display | — |
 | CI | `windows-latest` build + tests | `ubuntu-latest` build + tests under `xvfb-run` | — |
 
-Shared, OS-independent additions (Windows and Linux): **optional HTTPS** via
-rustls/ring + tokio-rustls (built-in rcgen local CA or custom PEM cert/key) and
-**trusted devices** (SHA-256-hashed 256-bit tokens). Persistent files live in
-the shared config dir (`%APPDATA%\PencilBridge` on Windows,
+Shared, OS-independent additions (Windows and Linux): **optional app-layer
+encryption** for the WebSocket (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 in
+ring, Argon2id for typed pairing codes, pure-JS noble bundle in the browser so
+it works over plain HTTP without WebCrypto or a CA), **optional HTTPS** via
+rustls/ring + tokio-rustls (built-in rcgen local CA or custom PEM cert/key),
+and **trusted devices** (256-bit tokens stored as SHA-256 hashes; encrypted
+reconnects use a key id derived from the hash). Persistent files live in the
+shared config dir (`%APPDATA%\PencilBridge` on Windows,
 `~/.config/pencilbridge` on Linux, overridable with
 `PENCILBRIDGE_CONFIG_DIR`): `trusted-devices.json` and `tls/ca.pem`,
 `tls/ca-key.pem` (0600 on Unix). No OS TLS store or native crypto backend is
-required.
+required; the QR pre-shared secret and PIN salt exist only in process memory.
 
 ### Linux backend details and current limits
 
