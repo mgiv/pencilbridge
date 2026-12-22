@@ -1,20 +1,24 @@
-//! Pen-prioritised ("foveated") tile scheduling.
+//! Pointer-prioritised ("foveated") tile scheduling.
 //!
 //! The stream divides every frame into tiles. Only tiles whose pixels changed
 //! since the last sent state become dirty. When a whole-screen change arrives
 //! the encoder sends one complete JPEG; otherwise it sends dirty tiles in this
 //! order:
 //!
-//! 1. Hot tiles - dirty tiles within a small radius of the pen position,
-//!    including the pen's predicted position a few tens of milliseconds ahead.
-//!    These are sent first, at the highest tile quality.
+//! 1. Hot tiles - dirty tiles within a small radius of an active focus: the
+//!    tablet pointer (Apple Pencil, including its predicted position a few
+//!    tens of milliseconds ahead) and/or the real PC mouse cursor (including
+//!    its predicted position from smoothed motion). These are sent first, at
+//!    the highest tile quality.
 //! 2. Background tiles - remaining dirty tiles, ordered by distance to the
-//!    pen minus an age bonus, filled in while the per-tick byte budget lasts.
-//!    Ageing guarantees every dirty tile eventually reaches the client.
+//!    nearest active focus minus an age bonus, filled in while the per-tick
+//!    byte budget lasts. Ageing guarantees every dirty tile eventually reaches
+//!    the client.
 //!
-//! The result is that local updates around the Apple Pencil (ink appearing
-//! under the tip while drawing) reach the iPad first even when the rest of the
-//! screen is changing or bandwidth is tight.
+//! The result is that local updates around either the Apple Pencil (ink
+//! appearing under the tip while drawing) or the PC mouse cursor (moving or
+//! hovering over controls while watching the tablet) reach the client first
+//! even when the rest of the screen is changing or bandwidth is tight.
 
 pub const TILE_SIZE: u32 = 128;
 /// Hot zone radius as a multiple of the tile size.
@@ -96,8 +100,9 @@ impl TileGrid {
     }
 }
 
-/// Pen focus in stream pixel coordinates: current point p0 and predicted
-/// point p1 after lookahead.
+/// A tracked pointer's focus in stream pixel coordinates: current point p0
+/// and predicted point p1 after lookahead. Used for the tablet pointer and the
+/// real PC mouse cursor.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PenFocus {
     pub active: bool,
@@ -146,7 +151,10 @@ impl PenFocus {
 /// Parameters for one planning pass.
 #[derive(Clone, Copy, Debug)]
 pub struct PlanContext {
+    /// Tablet pen/pointer focus (drives hot tiles and background ordering).
     pub focus: PenFocus,
+    /// Real PC mouse cursor focus, prioritised beside the pen when active.
+    pub cursor: PenFocus,
     /// Send a full frame instead of tiles when this fraction of tiles is dirty.
     pub full_ratio: f32,
 }
@@ -253,15 +261,34 @@ impl FoveatedScheduler {
             let Some(tile) = grid.tiles.get(idx) else {
                 continue;
             };
-            let dist = point_segment_distance(
-                tile.cx,
-                tile.cy,
-                ctx.focus.x0,
-                ctx.focus.y0,
-                ctx.focus.x1,
-                ctx.focus.y1,
-            );
-            let is_hot = ctx.focus.active && dist <= hot_radius;
+            // Score against every active focus (tablet pointer and system
+            // cursor) so areas around both stay hot at the same time. When no
+            // focus is active, distance to the tablet pointer still orders
+            // background tiles deterministically.
+            let mut nearest = f32::INFINITY;
+            let mut any_active = false;
+            for focus in [ctx.focus, ctx.cursor] {
+                if !focus.active {
+                    continue;
+                }
+                any_active = true;
+                nearest = nearest.min(point_segment_distance(
+                    tile.cx, tile.cy, focus.x0, focus.y0, focus.x1, focus.y1,
+                ));
+            }
+            let dist = if any_active {
+                nearest
+            } else {
+                point_segment_distance(
+                    tile.cx,
+                    tile.cy,
+                    ctx.focus.x0,
+                    ctx.focus.y0,
+                    ctx.focus.x1,
+                    ctx.focus.y1,
+                )
+            };
+            let is_hot = any_active && dist <= hot_radius;
             let planned = PlannedTile {
                 index: idx,
                 hot: is_hot,
@@ -310,7 +337,16 @@ mod tests {
     fn ctx(active: bool, x: f32, y: f32, vx: f32, vy: f32, w: u32, h: u32) -> PlanContext {
         PlanContext {
             focus: PenFocus::from_normalized(active, x, y, vx, vy, w, h),
+            cursor: PenFocus::default(),
             full_ratio: 0.5,
+        }
+    }
+
+    fn dual_ctx(pen: PenFocus, cursor: PenFocus, full_ratio: f32) -> PlanContext {
+        PlanContext {
+            focus: pen,
+            cursor,
+            full_ratio,
         }
     }
 
@@ -432,6 +468,82 @@ mod tests {
         assert!(plan.tiles.iter().all(|t| !t.hot));
         assert_eq!(plan.tiles[0].index, 0);
         assert_eq!(plan.tiles.last().unwrap().index, 15);
+    }
+
+    #[test]
+    fn cursor_is_hot_even_when_pen_is_elsewhere_or_inactive() {
+        let grid = TileGrid::new(1024, 1024); // 8x8 tiles
+        let cursor = PenFocus::from_normalized(true, 0.94, 0.94, 0.0, 0.0, 1024, 1024);
+        // Pen at top-left tile 0, cursor at bottom-right tile 63. Dirty tiles:
+        // both focus tiles plus a far-from-both middle tile.
+        let dirty = vec![63, 27, 0];
+        let mut sched = FoveatedScheduler::new(grid.tiles.len());
+        let plan = sched.plan(
+            &grid,
+            &dirty,
+            &dual_ctx(
+                PenFocus::from_normalized(true, 0.05, 0.05, 0.0, 0.0, 1024, 1024),
+                cursor,
+                0.5,
+            ),
+        );
+        assert!(!plan.full);
+        let hot: Vec<usize> = plan
+            .tiles
+            .iter()
+            .filter(|t| t.hot)
+            .map(|t| t.index)
+            .collect();
+        assert_eq!(
+            hot,
+            vec![63, 0],
+            "both pen and cursor tiles stay hot: {plan:?}"
+        );
+        let bg_first = plan.tiles.iter().position(|t| !t.hot).unwrap();
+        assert_eq!(bg_first, 2);
+        assert_eq!(plan.tiles[2].index, 27);
+
+        // With the pen inactive the cursor alone still drives hot tiles.
+        let plan = sched.plan(
+            &grid,
+            &dirty,
+            &dual_ctx(
+                PenFocus::from_normalized(false, 0.05, 0.05, 0.0, 0.0, 1024, 1024),
+                cursor,
+                0.5,
+            ),
+        );
+        let hot: Vec<usize> = plan
+            .tiles
+            .iter()
+            .filter(|t| t.hot)
+            .map(|t| t.index)
+            .collect();
+        assert_eq!(hot, vec![63]);
+        assert_eq!(plan.tiles[0].index, 63, "cursor tile is sent first");
+        assert!(!plan.tiles[1].hot);
+    }
+
+    #[test]
+    fn cursor_lookahead_makes_tiles_ahead_of_a_fast_cursor_hot() {
+        let grid = TileGrid::new(1280, 256); // 10 tiles in one row
+        let mut sched = FoveatedScheduler::new(grid.tiles.len());
+        // Cursor near x=64 moving right at 2.5 screen-widths/sec: ~192 px ahead.
+        let cursor = PenFocus::from_normalized(true, 0.05, 0.5, 2.5, 0.0, 1280, 256);
+        let plan = sched.plan(
+            &grid,
+            &[9, 1, 0],
+            &dual_ctx(PenFocus::default(), cursor, 0.5),
+        );
+        let hot: Vec<usize> = plan
+            .tiles
+            .iter()
+            .filter(|t| t.hot)
+            .map(|t| t.index)
+            .collect();
+        assert_eq!(hot, vec![0, 1], "cursor tile and lookahead tile: {plan:?}");
+        let bg_first = plan.tiles.iter().position(|t| !t.hot).unwrap();
+        assert_eq!(plan.tiles[bg_first].index, 9);
     }
 
     #[test]

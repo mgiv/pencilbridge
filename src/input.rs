@@ -1,4 +1,5 @@
-//! Mouse input injection and Apple Pencil activity tracking.
+//! Mouse/keyboard/scroll input injection, Apple Pencil activity tracking and
+//! system-cursor focus tracking.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -124,12 +125,74 @@ pub struct MouseEvent {
     pub dy: i32,
 }
 
-/// Platform mouse backend, abstracted so state transitions can be unit tested
+/// One key press from the remote keyboard. `code` is the browser's physical
+/// `KeyboardEvent.code` (preferred so shortcuts work across layouts) and `key`
+/// is the logical key name or character fallback.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyInput {
+    pub key: String,
+    pub code: String,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+}
+
+impl KeyInput {
+    /// Validate and parse a `key` client message. Returns None for empty or
+    /// oversized fields so malformed messages are ignored.
+    pub fn from_message(key: &str, code: Option<&str>, modifiers: &[String]) -> Option<Self> {
+        let key = key.trim();
+        let code = code.unwrap_or("").trim();
+        if key.is_empty() || key.len() > 32 || code.len() > 32 {
+            return None;
+        }
+        let mut out = Self {
+            key: key.to_owned(),
+            code: code.to_owned(),
+            ..Self::default()
+        };
+        for modifier in modifiers {
+            match modifier.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => out.ctrl = true,
+                "alt" | "option" => out.alt = true,
+                "shift" => out.shift = true,
+                "meta" | "cmd" | "command" | "win" | "super" => out.meta = true,
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Maximum characters accepted in one `text` client message.
+pub const MAX_TEXT_CHARS: usize = 1024;
+/// Maximum wheel notches accepted in one `scroll` client message per axis.
+pub const MAX_SCROLL_NOTCHES: i32 = 20;
+
+/// Platform input backend, abstracted so state transitions can be unit tested
 /// and so each OS only implements event injection and the virtual-screen rect.
+/// Keyboard and scroll defaults report an error for backends without support.
 pub trait MouseSink: Send + Sync {
     fn send(&self, events: &[MouseEvent]) -> Result<(), String>;
     /// Virtual screen rectangle: left, top, width, height.
     fn virtual_screen(&self) -> (i32, i32, i32, i32);
+
+    /// Press and release one key (with any modifiers) once.
+    fn send_key(&self, _key: &KeyInput) -> Result<(), String> {
+        Err("keyboard input injection is not implemented on this platform yet".to_owned())
+    }
+
+    /// Type literal text (Unicode where the platform supports it).
+    fn send_text(&self, _text: &str) -> Result<(), String> {
+        Err("keyboard input injection is not implemented on this platform yet".to_owned())
+    }
+
+    /// Scroll by whole wheel notches: positive `dy` scrolls up, positive `dx`
+    /// scrolls right.
+    fn send_scroll(&self, _dx: i32, _dy: i32) -> Result<(), String> {
+        Err("scroll input injection is not implemented on this platform yet".to_owned())
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -340,6 +403,185 @@ impl Default for PenTracker {
     }
 }
 
+/// Live focus snapshot for the real PC mouse cursor mapped onto the captured
+/// display. `active` stays true while the cursor is visible inside that
+/// monitor; `age_ms` is time since it last moved (the fast-cadence window).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CursorSnapshot {
+    pub active: bool,
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub age_ms: u64,
+}
+
+impl Default for CursorSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            x: 0.5,
+            y: 0.5,
+            vx: 0.0,
+            vy: 0.0,
+            age_ms: u64::MAX,
+        }
+    }
+}
+
+struct CursorInner {
+    monitor: Option<(i32, i32, u32, u32)>,
+    active: bool,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    last_time: Option<Instant>,
+    last_motion: Option<Instant>,
+    last_px: Option<(i32, i32)>,
+}
+
+/// Tracks the real OS cursor position (sampled by the capture thread) so the
+/// stream scheduler can give the same hot-tile treatment to areas around the
+/// mouse cursor as it does around the pen. Pure state: never injects input.
+pub struct CursorTracker {
+    inner: Mutex<CursorInner>,
+}
+
+/// Velocity from older movement is dropped after this age.
+const CURSOR_VELOCITY_MAX_AGE_MS: u64 = 200;
+
+impl CursorTracker {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(CursorInner {
+                monitor: None,
+                active: false,
+                x: 0.5,
+                y: 0.5,
+                vx: 0.0,
+                vy: 0.0,
+                last_time: None,
+                last_motion: None,
+                last_px: None,
+            }),
+        }
+    }
+
+    /// Feed the latest global cursor sample for the captured monitor. `None`
+    /// means the cursor is hidden or unavailable (e.g. another monitor).
+    /// Returns true when the cursor is inside the monitor and moved since the
+    /// previous sample (including first appearance).
+    pub fn update(
+        &self,
+        monitor: &MonitorInfo,
+        position: Option<(i32, i32)>,
+        now: Instant,
+    ) -> bool {
+        let key = (monitor.x, monitor.y, monitor.width, monitor.height);
+        let inside = position.filter(|&(px, py)| {
+            monitor.width > 0
+                && monitor.height > 0
+                && px >= monitor.x
+                && py >= monitor.y
+                && (px as i64) < monitor.x as i64 + monitor.width as i64
+                && (py as i64) < monitor.y as i64 + monitor.height as i64
+        });
+        let mut p = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if p.monitor != Some(key) {
+            p.monitor = Some(key);
+            p.active = false;
+            p.vx = 0.0;
+            p.vy = 0.0;
+            p.last_time = None;
+            p.last_motion = None;
+            p.last_px = None;
+        }
+        let Some((px, py)) = inside else {
+            p.active = false;
+            p.vx = 0.0;
+            p.vy = 0.0;
+            p.last_time = None;
+            p.last_motion = None;
+            p.last_px = None;
+            return false;
+        };
+        let w = monitor.width.saturating_sub(1).max(1) as f32;
+        let h = monitor.height.saturating_sub(1).max(1) as f32;
+        let nx = ((px - monitor.x) as f32 / w).clamp(0.0, 1.0);
+        let ny = ((py - monitor.y) as f32 / h).clamp(0.0, 1.0);
+        let first = !p.active;
+        let same_px = p.last_px == Some((px, py));
+        let moved = first || !same_px;
+        if first {
+            p.vx = 0.0;
+            p.vy = 0.0;
+            p.last_motion = Some(now);
+        } else if same_px {
+            // Stationary cursor: no lookahead and no fast-capture window.
+            p.vx = 0.0;
+            p.vy = 0.0;
+        } else {
+            if let Some(last) = p.last_time {
+                let dt = now.saturating_duration_since(last).as_secs_f32();
+                if (0.0005..=0.20).contains(&dt) {
+                    let sx = ((nx - p.x) / dt).clamp(-6.0, 6.0);
+                    let sy = ((ny - p.y) / dt).clamp(-6.0, 6.0);
+                    p.vx = p.vx * 0.45 + sx * 0.55;
+                    p.vy = p.vy * 0.45 + sy * 0.55;
+                } else {
+                    p.vx = 0.0;
+                    p.vy = 0.0;
+                }
+            }
+            p.last_motion = Some(now);
+        }
+        p.active = true;
+        p.x = nx;
+        p.y = ny;
+        p.last_time = Some(now);
+        p.last_px = Some((px, py));
+        moved
+    }
+
+    pub fn snapshot(&self, now: Instant) -> CursorSnapshot {
+        let p = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !p.active {
+            return CursorSnapshot::default();
+        }
+        let age_ms = p
+            .last_motion
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64)
+            .unwrap_or(u64::MAX);
+        let stale = age_ms > CURSOR_VELOCITY_MAX_AGE_MS;
+        CursorSnapshot {
+            active: true,
+            x: p.x,
+            y: p.y,
+            vx: if stale { 0.0 } else { p.vx },
+            vy: if stale { 0.0 } else { p.vy },
+            age_ms,
+        }
+    }
+
+    pub fn reset(&self) {
+        let mut p = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        p.monitor = None;
+        p.active = false;
+        p.vx = 0.0;
+        p.vy = 0.0;
+        p.last_time = None;
+        p.last_motion = None;
+        p.last_px = None;
+    }
+}
+
+impl Default for CursorTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ActivePress {
     client_id: u64,
@@ -359,6 +601,7 @@ pub struct InputHub {
     state: Mutex<InjectState>,
     sink: Arc<dyn MouseSink>,
     pen: PenTracker,
+    cursor: CursorTracker,
     last_error: Mutex<Option<String>>,
 }
 
@@ -373,6 +616,7 @@ impl InputHub {
             state: Mutex::new(InjectState::default()),
             sink,
             pen: PenTracker::new(),
+            cursor: CursorTracker::new(),
             last_error: Mutex::new(None),
         }
     }
@@ -403,6 +647,52 @@ impl InputHub {
 
     pub fn pen_snapshot(&self) -> PenSnapshot {
         self.pen.snapshot(Instant::now())
+    }
+
+    /// Feed the capture thread's latest real-cursor sample for the selected
+    /// monitor. Does not touch the OS input queue.
+    pub fn update_cursor_position(
+        &self,
+        monitor: &MonitorInfo,
+        position: Option<(i32, i32)>,
+    ) -> bool {
+        self.cursor.update(monitor, position, Instant::now())
+    }
+
+    pub fn cursor_snapshot(&self) -> CursorSnapshot {
+        self.cursor.snapshot(Instant::now())
+    }
+
+    /// Forward one remote keyboard shortcut/key tap from an authenticated
+    /// client. Honours the mouse-input pause switch (no injection while off).
+    pub fn handle_key(&self, key: &KeyInput) {
+        if !self.enabled() {
+            return;
+        }
+        self.record_error(self.sink.send_key(key));
+    }
+
+    /// Type literal text from an authenticated client. Oversized messages are
+    /// truncated to MAX_TEXT_CHARS.
+    pub fn handle_text(&self, text: &str) {
+        if !self.enabled() || text.is_empty() {
+            return;
+        }
+        let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
+        self.record_error(self.sink.send_text(&text));
+    }
+
+    /// Deliver wheel scroll notches (positive dy = up, positive dx = right).
+    pub fn handle_scroll(&self, dx: i32, dy: i32) {
+        if !self.enabled() {
+            return;
+        }
+        let dx = dx.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
+        let dy = dy.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        self.record_error(self.sink.send_scroll(dx, dy));
     }
 
     /// Seed a sample pen position for the offline preview/demo snapshot.
@@ -551,6 +841,9 @@ mod tests {
     struct RecordingSink {
         screen: (i32, i32, i32, i32),
         batches: Mutex<Vec<Vec<MouseEvent>>>,
+        keys: Mutex<Vec<KeyInput>>,
+        texts: Mutex<Vec<String>>,
+        scrolls: Mutex<Vec<(i32, i32)>>,
     }
 
     impl RecordingSink {
@@ -558,10 +851,22 @@ mod tests {
             Arc::new(Self {
                 screen,
                 batches: Mutex::new(Vec::new()),
+                keys: Mutex::new(Vec::new()),
+                texts: Mutex::new(Vec::new()),
+                scrolls: Mutex::new(Vec::new()),
             })
         }
         fn take(&self) -> Vec<Vec<MouseEvent>> {
             std::mem::take(&mut *self.batches.lock().unwrap())
+        }
+        fn take_keys(&self) -> Vec<KeyInput> {
+            std::mem::take(&mut *self.keys.lock().unwrap())
+        }
+        fn take_texts(&self) -> Vec<String> {
+            std::mem::take(&mut *self.texts.lock().unwrap())
+        }
+        fn take_scrolls(&self) -> Vec<(i32, i32)> {
+            std::mem::take(&mut *self.scrolls.lock().unwrap())
         }
     }
 
@@ -572,6 +877,18 @@ mod tests {
         }
         fn virtual_screen(&self) -> (i32, i32, i32, i32) {
             self.screen
+        }
+        fn send_key(&self, key: &KeyInput) -> Result<(), String> {
+            self.keys.lock().unwrap().push(key.clone());
+            Ok(())
+        }
+        fn send_text(&self, text: &str) -> Result<(), String> {
+            self.texts.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+        fn send_scroll(&self, dx: i32, dy: i32) -> Result<(), String> {
+            self.scrolls.lock().unwrap().push((dx, dy));
+            Ok(())
         }
     }
 
@@ -832,6 +1149,92 @@ mod tests {
         assert_eq!(b.len(), 2);
         assert!(b[0].iter().any(|e| e.flags & FLAG_MIDDLEUP != 0));
         assert!(b[1].iter().any(|e| e.flags & FLAG_LEFTDOWN != 0));
+    }
+
+    #[test]
+    fn cursor_tracker_maps_monitor_pixels_and_predicts_motion() {
+        let tracker = CursorTracker::new();
+        let m = monitor(); // x=1920, y=176, 1440x900
+        let t0 = Instant::now();
+        assert!(!tracker.update(&m, None, t0));
+        assert!(!tracker.snapshot(t0).active);
+
+        // Entering the monitor is a move; centre maps to ~0.5, 0.5.
+        assert!(tracker.update(&m, Some((1920 + 719, 176 + 449)), t0));
+        let s = tracker.snapshot(t0);
+        assert!(s.active);
+        assert!((s.x - 0.5).abs() < 0.001 && (s.y - 0.5).abs() < 0.001);
+        assert_eq!(s.age_ms, 0);
+        assert_eq!((s.vx, s.vy), (0.0, 0.0));
+
+        // Re-sampling the same pixel is not movement and clears lookahead.
+        assert!(!tracker.update(
+            &m,
+            Some((1920 + 719, 176 + 449)),
+            t0 + std::time::Duration::from_millis(8)
+        ));
+        let s = tracker.snapshot(t0 + std::time::Duration::from_millis(8));
+        assert!(s.active);
+        assert_eq!(s.age_ms, 8);
+        assert_eq!(s.vx, 0.0);
+
+        // Moving right produces positive normalized velocity and fresh age.
+        let t1 = t0 + std::time::Duration::from_millis(16);
+        assert!(tracker.update(&m, Some((1920 + 759, 176 + 449)), t1));
+        let s = tracker.snapshot(t1);
+        assert!(s.active && s.vx > 0.0 && s.vy.abs() < 1e-6);
+        assert_eq!(s.age_ms, 0);
+
+        // Hiding/leaving the captured monitor drops focus entirely.
+        assert!(!tracker.update(&m, None, t1 + std::time::Duration::from_millis(8)));
+        assert!(
+            !tracker
+                .snapshot(t1 + std::time::Duration::from_millis(8))
+                .active
+        );
+        assert!(!tracker.update(
+            &m,
+            Some((1920 + 1440, 176 + 10)),
+            t1 + std::time::Duration::from_millis(16)
+        ));
+        assert!(!tracker.snapshot(t1).active);
+    }
+
+    #[test]
+    fn remote_key_text_and_scroll_dispatch_to_the_sink_with_bounds() {
+        let sink = RecordingSink::new((0, 0, 1920, 1080));
+        let hub = hub(&sink);
+        let key = KeyInput::from_message(
+            "c",
+            Some("KeyC"),
+            &["ctrl".into(), "SHIFT".into(), "bogus".into()],
+        )
+        .expect("valid key");
+        assert!(key.ctrl && key.shift && !key.alt && !key.meta);
+        assert!(KeyInput::from_message("", None, &[]).is_none());
+        assert!(KeyInput::from_message("x", Some(&"K".repeat(40)), &[]).is_none());
+
+        hub.handle_key(&key);
+        hub.handle_text(&"x".repeat(MAX_TEXT_CHARS + 5));
+        hub.handle_text("");
+        hub.handle_scroll(0, -2);
+        hub.handle_scroll(99, -99);
+        hub.handle_scroll(0, 0);
+
+        assert_eq!(sink.take_keys(), vec![key.clone()]);
+        let texts = sink.take_texts();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].chars().count(), MAX_TEXT_CHARS);
+        assert_eq!(sink.take_scrolls(), vec![(0, -2), (20, -20)]);
+
+        // Paused input drops remote keyboard and scroll messages too.
+        hub.set_enabled(false);
+        hub.handle_key(&key);
+        hub.handle_text("ignored");
+        hub.handle_scroll(1, 1);
+        assert!(sink.take_keys().is_empty());
+        assert!(sink.take_texts().is_empty());
+        assert!(sink.take_scrolls().is_empty());
     }
 
     #[test]

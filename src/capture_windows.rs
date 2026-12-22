@@ -276,6 +276,26 @@ impl CaptureSession {
         buf.blit(self.screen_dc, &self.monitor)?;
         Ok(Some(surface))
     }
+
+    /// Current visible system cursor position in virtual-screen pixels
+    /// (hotspot), or None when the cursor is hidden/unavailable. Read-only.
+    pub fn cursor_position(&self) -> Option<(i32, i32)> {
+        unsafe {
+            let mut ci = CURSORINFO {
+                cbSize: size_of::<CURSORINFO>() as u32,
+                flags: 0,
+                hCursor: ptr::null_mut(),
+                ptScreenPos: POINT { x: 0, y: 0 },
+            };
+            if GetCursorInfo(&mut ci) == 0
+                || (ci.flags & CURSOR_SHOWING) == 0
+                || ci.hCursor.is_null()
+            {
+                return None;
+            }
+            Some((ci.ptScreenPos.x, ci.ptScreenPos.y))
+        }
+    }
 }
 
 impl Drop for CaptureSession {

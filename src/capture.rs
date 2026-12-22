@@ -546,17 +546,23 @@ impl Default for FrameHub {
 
 /// How soon the next capture should run.
 ///
-/// - While pointer input samples are arriving (the last sample is fresh):
-///   the fast active cadence. Pointer input wakes capture immediately, so this
+/// - While pointer input samples are arriving (fresh pen sample or fresh OS
+///   cursor movement): the fast active cadence. Pen input wakes capture
+///   immediately and cursor motion is detected by the cursor poll, so this
 ///   only bounds how soon after a burst sample the next capture can run.
 /// - While a stream client is connected and the screen is changing: the preset cadence.
 /// - Static screen with a client: a relaxed 100 ms poll (backing off once the
-///   fresh input window ends so a paused pen does not keep BitBlt at 250 Hz).
+///   fresh input window ends so a paused pen does not keep BitBlt at 250 Hz);
+///   the real cursor is still polled more often so motion wakes capture at once.
 /// - No client: 120 ms (250 ms while the desktop window is hidden in the tray),
 ///   plus an immediate capture whenever a keyframe/wake is requested.
-fn desired_interval(shared: &AppShared, pen_input_fresh: bool, recent_change: bool) -> Duration {
+fn desired_interval(
+    shared: &AppShared,
+    pointer_input_fresh: bool,
+    recent_change: bool,
+) -> Duration {
     let q = shared.current_quality();
-    if pen_input_fresh {
+    if pointer_input_fresh {
         return Duration::from_millis(q.active_interval_ms());
     }
     if shared.clients.load(Ordering::Relaxed) == 0 {
@@ -577,11 +583,21 @@ const RECENT_CHANGE_WINDOW: Duration = Duration::from_millis(900);
 /// Pointer samples arriving within this age keep capture on the fast active
 /// cadence. Older samples still act as pen focus for the scheduler, but no
 /// longer force rapid whole-screen polling by themselves.
-const PEN_INPUT_RECENT_MS: u64 = 24;
+pub(crate) const PEN_INPUT_RECENT_MS: u64 = 24;
+/// Real-cursor movement within this age keeps capture on the fast cadence.
+pub(crate) const CURSOR_INPUT_RECENT_MS: u64 = 32;
+/// How often the capture thread samples the real OS cursor while a stream
+/// client is connected, so mouse motion on a static screen wakes capture
+/// immediately instead of waiting for the relaxed 100 ms idle poll.
+const CURSOR_POLL_MS: u64 = 8;
 
-fn pen_input_fresh(shared: &AppShared) -> bool {
+pub(crate) fn pointer_input_fresh(shared: &AppShared) -> bool {
     let pen = shared.input.pen_snapshot();
-    pen.active && pen.age_ms <= PEN_INPUT_RECENT_MS
+    if pen.active && pen.age_ms <= PEN_INPUT_RECENT_MS {
+        return true;
+    }
+    let cursor = shared.input.cursor_snapshot();
+    cursor.active && cursor.age_ms <= CURSOR_INPUT_RECENT_MS
 }
 
 /// Capture thread entry point. Recreates GDI resources and its small surface
@@ -676,11 +692,30 @@ pub fn run_capture(shared: Arc<AppShared>) {
             }
         }
 
-        // Conditions can become more urgent while we sleep (pen touch, a new
-        // client, or a forced keyframe frame); pull the next capture earlier.
+        // Sample the real OS cursor (read-only) for hot-tile scheduling and
+        // capture wake. With a client connected the light cursor poll runs
+        // between captures so mouse motion on a static screen triggers an
+        // immediate capture; without one the normal cadence is enough.
+        let cursor_now = Instant::now();
+        let has_stream_clients = shared.stream_tx.receiver_count() > 0;
+        let mut cursor_moved = false;
+        if let (Some(sess), Some(idx)) = (session.as_ref(), current_idx) {
+            if let Some(monitor) = shared.monitors.get(idx) {
+                cursor_moved = shared
+                    .input
+                    .update_cursor_position(monitor, sess.cursor_position());
+            }
+        }
+        if cursor_moved && has_stream_clients && cursor_now < next_frame_at {
+            next_frame_at = cursor_now;
+        }
+
+        // Conditions can become more urgent while we sleep (pen touch, cursor
+        // motion, a new client, or a forced keyframe frame); pull the next
+        // capture earlier.
         if session.is_some() {
             let recent = now.saturating_duration_since(last_change) < RECENT_CHANGE_WINDOW;
-            let desired = desired_interval(&shared, pen_input_fresh(&shared), recent);
+            let desired = desired_interval(&shared, pointer_input_fresh(&shared), recent);
             let candidate = last_capture_at + desired;
             if candidate < next_frame_at {
                 next_frame_at = candidate;
@@ -692,9 +727,13 @@ pub fn run_capture(shared: Arc<AppShared>) {
 
         let now = Instant::now();
         if now < next_frame_at {
-            // Sleep exactly until the next scheduled capture, or wake early
-            // when pointer input/keyframe/visibility asks for one sooner.
-            let wait_for = next_frame_at - now;
+            // Sleep until the next scheduled capture, wake early when pointer
+            // input/keyframe/visibility asks for one sooner, and keep a light
+            // cursor poll cadence while clients are streaming.
+            let mut wait_for = next_frame_at - now;
+            if has_stream_clients && session.is_some() {
+                wait_for = wait_for.min(Duration::from_millis(CURSOR_POLL_MS));
+            }
             wake_seen = shared.wait_capture_wake(wake_seen, wait_for);
             continue;
         }
@@ -758,7 +797,7 @@ pub fn run_capture(shared: Arc<AppShared>) {
         // If unchanged and not forced, dropping the surface returns it to the pool.
         let spent = tick_start.elapsed();
         let recent = last_change.elapsed() < RECENT_CHANGE_WINDOW;
-        let interval = desired_interval(&shared, pen_input_fresh(&shared), recent);
+        let interval = desired_interval(&shared, pointer_input_fresh(&shared), recent);
         next_frame_at = tick_start + interval.max(spent);
     }
     shared.capture_fps_x10.store(0, Ordering::Relaxed);
@@ -980,12 +1019,12 @@ mod tests {
         );
         shared.client_connected();
         assert_eq!(
-            desired_interval(&shared, pen_input_fresh(&shared), false),
+            desired_interval(&shared, pointer_input_fresh(&shared), false),
             Duration::from_millis(100),
             "static screen waits for the relaxed poll"
         );
         assert_eq!(
-            desired_interval(&shared, pen_input_fresh(&shared), true),
+            desired_interval(&shared, pointer_input_fresh(&shared), true),
             Duration::from_millis(33),
             "recent screen changes use the preset idle cadence"
         );
@@ -1001,11 +1040,49 @@ mod tests {
             0.5,
             &monitor,
         );
-        assert!(pen_input_fresh(&shared));
+        assert!(pointer_input_fresh(&shared));
         assert_eq!(
-            desired_interval(&shared, pen_input_fresh(&shared), false),
+            desired_interval(&shared, pointer_input_fresh(&shared), false),
             Duration::from_millis(4),
             "fresh pointer samples wake capture on the fast cadence"
         );
+
+        // Real OS cursor motion (fed synthetically here, no OS injection) also
+        // drives the fast cadence; a stationary cursor does not.
+        let cursor_shared = AppShared::new_live(
+            vec![monitor.clone()],
+            "TESTAB".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Balanced,
+            0,
+            false,
+        );
+        cursor_shared.client_connected();
+        assert!(
+            cursor_shared
+                .input
+                .update_cursor_position(&monitor, Some((100, 100)))
+        );
+        assert!(pointer_input_fresh(&cursor_shared));
+        assert_eq!(
+            desired_interval(&cursor_shared, pointer_input_fresh(&cursor_shared), false),
+            Duration::from_millis(4),
+            "fresh cursor movement uses the fast cadence"
+        );
+        assert!(
+            !cursor_shared
+                .input
+                .update_cursor_position(&monitor, Some((100, 100)))
+        );
+        // A cursor outside the selected monitor is not an active focus.
+        assert!(
+            !cursor_shared.input.update_cursor_position(
+                &monitor,
+                Some((monitor.x + monitor.width as i32 + 5, 100))
+            )
+        );
+        assert!(!cursor_shared.input.cursor_snapshot().active);
+        assert!(!pointer_input_fresh(&cursor_shared));
     }
 }

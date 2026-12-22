@@ -23,4 +23,8 @@ impl CaptureSession {
     pub fn capture(&self) -> Result<Option<Arc<CapturedBuffer>>, String> {
         Err("screen capture is not implemented on this platform yet".to_owned())
     }
+
+    pub fn cursor_position(&self) -> Option<(i32, i32)> {
+        None
+    }
 }

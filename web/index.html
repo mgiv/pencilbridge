@@ -14,9 +14,9 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png?v=2">
   <link rel="icon" href="/favicon.ico?v=2" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png?v=2">
-  <link rel="stylesheet" href="/style.css?v=4">
+  <link rel="stylesheet" href="/style.css?v=5">
   <script src="/crypto.js?v=1" defer></script>
-  <script src="/app.js?v=5" defer></script>
+  <script src="/app.js?v=6" defer></script>
 </head>
 <body>
   <div id="app" class="app">
@@ -41,8 +41,15 @@
         </div>
       </header>
 
-      <nav id="toolbar" class="toolbar" aria-label="Tablet tools">
-        <div class="tool-group" role="group" aria-label="Mouse button">
+      <nav id="toolbar" class="toolbar" aria-label="Tools">
+        <div class="tool-group" role="group" aria-label="Control mode">
+          <button class="tool tool-mode" id="modeToggle" type="button" title="Switch to remote control" aria-label="Switch to remote control mode" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 11V6.5a2.5 2.5 0 0 1 5 0V11"/><path d="M13 10.5V9a2 2 0 0 1 4 0v2"/><path d="M17 11V8.5a2 2 0 0 1 4 0V15a6 6 0 0 1-6 6h-2.2a5 5 0 0 1-3.9-1.9L4.3 13a1.9 1.9 0 0 1 2.9-2.4L8 11"/></svg>
+            <span id="modeToggleLabel">Remote</span>
+          </button>
+        </div>
+        <div class="tool-sep" aria-hidden="true"></div>
+        <div class="tool-group tablet-only" role="group" aria-label="Mouse button">
           <button class="tool active" data-tool="left" type="button" aria-pressed="true" title="Draw — left click">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4.2-1L18.6 8.6a2.1 2.1 0 0 0-3-3L5.2 15.8 4 20z"/><path d="M13.6 6.6l3 3"/><path d="M4 20l1-4.2"/></svg>
             <span>Draw</span>
@@ -56,7 +63,18 @@
             <span>Middle</span>
           </button>
         </div>
-        <div class="tool-sep" aria-hidden="true"></div>
+        <div class="tool-sep tablet-only" aria-hidden="true"></div>
+        <div class="tool-group remote-only" role="group" aria-label="Remote controls">
+          <button class="tool" id="remoteKeys" type="button" title="Keyboard" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2.6"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M7 14h10"/></svg>
+            <span>Keys</span>
+          </button>
+          <button class="tool" id="remoteScroll" type="button" title="Scroll: drag with one finger" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18"/><path d="M8 7l4-4 4 4"/><path d="M8 17l4 4 4-4"/></svg>
+            <span>Scroll</span>
+          </button>
+        </div>
+        <div class="tool-sep remote-only" aria-hidden="true"></div>
         <div class="tool-group" role="group" aria-label="Zoom">
           <button class="tool" id="zoomOut" type="button" title="Zoom out">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/><path d="M8 11h6"/></svg>
@@ -84,6 +102,27 @@
           </button>
         </div>
       </nav>
+
+      <div id="keyboardDock" class="keyboard-dock" role="group" aria-label="Remote keyboard" hidden>
+        <div class="kbd-input-row">
+          <input id="kbdInput" class="kbd-input" type="text" inputmode="text" enterkeyhint="send" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Type on your PC" aria-label="Type text on your PC">
+          <button id="kbdDone" class="kbd-done" type="button">Done</button>
+        </div>
+        <div class="kbd-keys" role="group" aria-label="Keys and modifiers">
+          <button class="kbd-key kbd-mod" data-kbd-mod="ctrl" type="button" aria-pressed="false">Ctrl</button>
+          <button class="kbd-key kbd-mod" data-kbd-mod="alt" type="button" aria-pressed="false">Alt</button>
+          <button class="kbd-key kbd-mod" data-kbd-mod="shift" type="button" aria-pressed="false">Shift</button>
+          <button class="kbd-key" data-kbd-key="Escape" data-kbd-code="Escape" type="button">Esc</button>
+          <button class="kbd-key" data-kbd-key="Tab" data-kbd-code="Tab" type="button">Tab</button>
+          <button class="kbd-key" data-kbd-key="Delete" data-kbd-code="Delete" type="button">Del</button>
+          <button class="kbd-key" data-kbd-key="ArrowLeft" data-kbd-code="ArrowLeft" type="button" aria-label="Left arrow">←</button>
+          <button class="kbd-key" data-kbd-key="ArrowUp" data-kbd-code="ArrowUp" type="button" aria-label="Up arrow">↑</button>
+          <button class="kbd-key" data-kbd-key="ArrowDown" data-kbd-code="ArrowDown" type="button" aria-label="Down arrow">↓</button>
+          <button class="kbd-key" data-kbd-key="ArrowRight" data-kbd-code="ArrowRight" type="button" aria-label="Right arrow">→</button>
+          <button class="kbd-key kbd-wide" data-kbd-key="Enter" data-kbd-code="Enter" type="button">Enter</button>
+          <button class="kbd-key kbd-wide" data-kbd-key="Backspace" data-kbd-code="Backspace" type="button" aria-label="Backspace">⌫</button>
+        </div>
+      </div>
 
       <div id="stats" class="stats-hud" hidden></div>
     </main>
@@ -116,9 +155,9 @@
     </div>
 
     <div id="settingsBackdrop" class="sheet-backdrop" hidden></div>
-    <aside id="settingsSheet" class="sheet" aria-label="Tablet settings" aria-hidden="true">
+    <aside id="settingsSheet" class="sheet" aria-label="Settings" aria-hidden="true">
       <div class="sheet-head">
-        <h2>Tablet settings</h2>
+        <h2>Settings</h2>
         <button id="closeSettings" class="icon-btn" type="button" aria-label="Close settings">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
@@ -167,7 +206,11 @@
           <button class="switch" id="optTrust" type="button" role="switch" aria-checked="false" aria-label="Trusted device"><span></span></button>
         </div>
         <div class="sheet-note">
-          <strong>Gestures</strong>
+          <strong>Remote control</strong>
+          <span>Tap <em>Remote</em> in the toolbar for finger control. Tap to click, hold for right-click, drag for drag-and-drop. Two fingers scroll at 100%, or zoom and pan when zoomed in. Use <em>Scroll</em> to swipe-scroll with one finger and <em>Keys</em> to type or send shortcuts.</span>
+        </div>
+        <div class="sheet-note">
+          <strong>Tablet gestures</strong>
           <span>Pinch with two fingers to zoom; drag with two fingers to pan while zoomed. Use <em>Fit</em> to reset.</span>
         </div>
         <div class="sheet-note">

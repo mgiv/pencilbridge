@@ -22,7 +22,7 @@ use crate::crypto::{
     ARGON2_M_COST, ARGON2_P_COST, ARGON2_T_COST, AuthMode, ClientAuth, RecordCipher,
     ServerHandshake,
 };
-use crate::input::{MouseButton, PointerAction, PointerKind};
+use crate::input::{KeyInput, MouseButton, PointerAction, PointerKind};
 use crate::protocol::{
     ClientMessage, crypto_error_json, crypto_hello_json, crypto_ready_json, hello_json, pong_json,
     trust_error_json, trusted_json, untrusted_json,
@@ -633,6 +633,35 @@ fn handle_client_text(
                     // immediately instead of waiting for its next timer tick.
                     shared.wake_capture();
                 }
+            }
+            None
+        }
+        Ok(ClientMessage::Key {
+            key,
+            code,
+            modifiers,
+        }) => {
+            if let Some(input) = KeyInput::from_message(&key, code.as_deref(), &modifiers) {
+                shared.input.handle_key(&input);
+                // Typing/scroll can change the screen; wake capture so the
+                // result is streamed without waiting for the idle poll.
+                shared.wake_capture();
+            }
+            None
+        }
+        Ok(ClientMessage::Text { text }) => {
+            if !text.is_empty() {
+                shared.input.handle_text(&text);
+                shared.wake_capture();
+            }
+            None
+        }
+        Ok(ClientMessage::Scroll { dx, dy }) => {
+            let dx = dx.unwrap_or(0);
+            let dy = dy.unwrap_or(0);
+            if dx != 0 || dy != 0 {
+                shared.input.handle_scroll(dx, dy);
+                shared.wake_capture();
             }
             None
         }
@@ -1403,6 +1432,58 @@ Connection: close
         assert!((pen.x - 0.25).abs() < 1e-4 && (pen.y - 0.75).abs() < 1e-4);
     }
 
+    #[test]
+    fn remote_key_text_and_scroll_messages_wake_capture_and_ignore_junk() {
+        // input_enabled=false keeps the real OS sink untouched; message
+        // parsing/dispatch still runs and valid control input wakes capture.
+        let shared = encrypted_shared();
+        let mut trusted_id = None;
+        let mut epoch = shared.capture_wake_epoch();
+
+        let reply = handle_client_text(
+            r#"{"type":"key","key":"c","code":"KeyC","modifiers":["ctrl"]}"#,
+            &shared,
+            7,
+            &mut trusted_id,
+        );
+        assert!(reply.is_none());
+        epoch += 1;
+        assert_eq!(shared.capture_wake_epoch(), epoch);
+
+        let reply = handle_client_text(
+            r#"{"type":"text","text":"hello"}"#,
+            &shared,
+            7,
+            &mut trusted_id,
+        );
+        assert!(reply.is_none());
+        epoch += 1;
+        assert_eq!(shared.capture_wake_epoch(), epoch);
+
+        let reply = handle_client_text(r#"{"type":"scroll","dy":-2}"#, &shared, 7, &mut trusted_id);
+        assert!(reply.is_none());
+        epoch += 1;
+        assert_eq!(shared.capture_wake_epoch(), epoch);
+
+        // Invalid/empty remote messages and unknown types are ignored.
+        for junk in [
+            r#"{"type":"key","key":""}"#,
+            r#"{"type":"text","text":""}"#,
+            r#"{"type":"scroll","dx":0,"dy":0}"#,
+            r#"{"type":"scroll"}"#,
+            r#"{"type":"unknown","x":1}"#,
+            r#"not json"#,
+        ] {
+            let reply = handle_client_text(junk, &shared, 7, &mut trusted_id);
+            assert!(reply.is_none(), "no control reply for {junk}");
+        }
+        assert_eq!(
+            shared.capture_wake_epoch(),
+            epoch,
+            "junk/empty messages must not wake capture"
+        );
+    }
+
     fn encrypted_shared() -> Arc<AppShared> {
         AppShared::new_live(
             test_monitors(),
@@ -1548,6 +1629,27 @@ Connection: close
         let pong = recv_decrypted(&mut ws, &mut session).await;
         assert_eq!(pong["type"], "pong");
         assert_eq!(pong["t"], 1.5);
+
+        // Remote-control key/text/scroll messages are accepted inside the
+        // encrypted transport (input paused here so nothing is injected).
+        let wake_before = shared.capture_wake_epoch();
+        for msg in [
+            serde_json::json!({"type": "key", "key": "c", "code": "KeyC", "modifiers": ["ctrl"]}),
+            serde_json::json!({"type": "text", "text": "hello"}),
+            serde_json::json!({"type": "scroll", "dx": 0, "dy": -1}),
+        ] {
+            send_encrypted(&mut ws, &mut session, msg).await;
+        }
+        wait_until(|| shared.capture_wake_epoch() >= wake_before + 3).await;
+        send_encrypted(
+            &mut ws,
+            &mut session,
+            serde_json::json!({"type": "ping", "t": 2.5}),
+        )
+        .await;
+        let pong2 = recv_decrypted(&mut ws, &mut session).await;
+        assert_eq!(pong2["type"], "pong");
+        assert_eq!(pong2["t"], 2.5);
 
         // Trusted-device issue and revoke over the encrypted transport.
         send_encrypted(

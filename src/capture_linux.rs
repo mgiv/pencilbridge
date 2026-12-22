@@ -127,6 +127,13 @@ impl CaptureSession {
         )?;
         Ok(Some(Arc::new(CapturedBuffer { data })))
     }
+
+    /// Current X11 root pointer position in root-window pixels, or None when
+    /// the query fails. Read-only; used for cursor-hot tile scheduling.
+    pub fn cursor_position(&self) -> Option<(i32, i32)> {
+        let reply = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        Some((i32::from(reply.root_x), i32::from(reply.root_y)))
+    }
 }
 
 impl std::fmt::Debug for CaptureSession {

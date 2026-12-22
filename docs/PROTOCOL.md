@@ -225,9 +225,9 @@ offset  size  field
 ```
 
 Header length: **19 bytes**. Coordinates are in stream pixels. Tiles are sent
-in pen-priority order (hot tiles around the Apple Pencil first, then background
-tiles within the preset byte budget). A full frame must have been received
-before tiles are meaningful.
+in pointer-priority order (hot tiles around the Apple Pencil and/or the real PC
+mouse cursor first, then background tiles within the preset byte budget). A
+full frame must have been received before tiles are meaningful.
 
 ### Type 3 — Full-frame band (v2 clients)
 
@@ -292,8 +292,43 @@ optional; unknown or malformed JSON is ignored. Any `down` while another button
 is held releases the old button first, and disconnecting a client releases a
 button it owns. `hover` never moves a pointer during an active press. After
 handling a pointer message the server immediately wakes the capture thread; while
-pointer samples are fresh (last sample ≤24 ms old) capture uses a 4 ms minimum
-spacing, then backs off to the preset cadence.
+pointer samples are fresh (pen sample ≤24 ms old, or real OS cursor movement
+≤32 ms old) capture uses a 4 ms minimum spacing, then backs off to the preset
+cadence. While a client is connected the capture thread also polls the real OS
+cursor every 8 ms so mouse motion on a static screen wakes capture immediately.
+
+Remote-control keyboard (used by Remote mode; works over plaintext and `e=1`):
+
+```json
+{ "type": "key", "key": "Enter", "code": "Enter", "modifiers": ["ctrl"] }
+{ "type": "key", "key": "c", "code": "KeyC", "modifiers": ["ctrl", "shift"] }
+{ "type": "text", "text": "hello" }
+```
+
+- `key` is required (max 32 bytes): a logical key name such as `Enter`,
+  `Backspace`, `Tab`, `Escape`, `Delete`, `ArrowLeft`/`ArrowUp`/`ArrowRight`/`ArrowDown`,
+  `Home`, `End`, `PageUp`, `PageDown`, `F1`–`F24`, or a single character.
+  `code` is an optional physical `KeyboardEvent.code` (for example `KeyC` or
+  `Digit1`); when present it is preferred so shortcuts follow the physical key
+  and applied modifiers. `modifiers` is an optional array of `ctrl`, `alt`,
+  `shift`, `meta` (unknown entries ignored). Each message is one tap/shortcut:
+  modifiers are pressed around the key and released, never left held. Empty or
+  oversized fields are ignored. At most 1024 characters of one `text` message are
+  injected; `\n`/`\r` become Enter and `\t` becomes Tab.
+- Keyboard, text and scroll messages are accepted on authenticated connections
+  and ignored while input is paused on the PC. They wake capture after handling.
+
+Mouse wheel scroll (whole notches; positive `dy` scrolls up, positive `dx`
+scrolls right; omitted axes default to zero):
+
+```json
+{ "type": "scroll", "dx": 0, "dy": -1 }
+```
+
+The server clamps each axis to ±20 notches per message. Windows injects
+`MOUSEEVENTF_WHEEL`/`MOUSEEVENTF_HWHEEL` (120 units per notch); Linux XTest
+clicks buttons 4/5 (up/down) and 6/7 (left/right).
+
 
 Application ping:
 
@@ -378,10 +413,17 @@ side lengths:
 | Crisp | 1920×1080 | 92 | 96 / 92 | 4:4:4 |
 
 Complete frames are paced to at most ~33 fps (30 ms minimum interval). Tile
-updates are input-woken: fresh pointer samples (≤24 ms old) use a 4 ms minimum
-capture spacing (~250 fps cap; a 120 Hz Pencil naturally drives ~120 captures/s),
-then capture backs off to the preset idle cadence while background bytes stay
-within the per-preset budget. `tile_size` is 128 px. A monitor larger than the
+updates are input-woken: fresh pointer samples (pen ≤24 ms old or real cursor
+motion ≤32 ms old) use a 4 ms minimum capture spacing (~250 fps cap; a 120 Hz
+Pencil naturally drives ~120 captures/s), then capture backs off to the preset
+idle cadence while background bytes stay within the per-preset budget. With a
+client connected the capture thread polls the real OS cursor every 8 ms (read
+only) so mouse movement on a static screen triggers an immediate capture. Hot
+tiles are scored against the pen segment and the cursor segment (both
+extrapolated 60 ms ahead) simultaneously; background ordering uses the nearest
+active focus.
+
+`tile_size` is 128 px. A monitor larger than the
 preset box (including 4K or 1440p displays) is downscaled to fit with Lanczos3;
 tile updates on downscaled streams resize only the dirty destination tiles from
 source crops, which produces the same pixels as a full-frame resize (covered by

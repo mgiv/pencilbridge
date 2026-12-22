@@ -11,6 +11,20 @@
   const ZOOM_STEP = 1.3;
   const HOVER_MIN_INTERVAL_MS = 12;
   const MAX_DECODE_IN_FLIGHT = 4;
+  const REMOTE_LONG_PRESS_MS = 450;
+  const REMOTE_DRAG_SLOP_PX = 10;
+  const REMOTE_SCROLL_STEP_PX = 36;
+  const MAX_TEXT_CHARS = 1024;
+  const MAX_SCROLL_NOTCHES = 20;
+  const KBD_SENTINEL = '\u200B';
+  const SPECIAL_KEY_CODES = {
+    Enter: 'Enter', Backspace: 'Backspace', Tab: 'Tab', Escape: 'Escape',
+    Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End',
+    PageUp: 'PageUp', PageDown: 'PageDown',
+    ArrowLeft: 'ArrowLeft', ArrowUp: 'ArrowUp', ArrowRight: 'ArrowRight', ArrowDown: 'ArrowDown',
+    CapsLock: 'CapsLock', PrintScreen: 'PrintScreen', ScrollLock: 'ScrollLock',
+    Pause: 'Pause', ContextMenu: 'ContextMenu', NumLock: 'NumLock',
+  };
 
   const $ = (id) => document.getElementById(id);
   const utf8Decoder = new TextDecoder();
@@ -25,9 +39,13 @@
     settingsBackdrop: $('settingsBackdrop'), settingsSheet: $('settingsSheet'), closeSettings: $('closeSettings'), doneSettings: $('doneSettings'),
     optTouch: $('optTouch'), optHover: $('optHover'), optRing: $('optRing'), optStats: $('optStats'), optTrust: $('optTrust'), trustDesc: $('trustDesc'),
     optEncrypt: $('optEncrypt'), encryptDesc: $('encryptDesc'), connectFineprint: $('connectFineprint'), disconnectBtn: $('disconnectBtn'),
+    modeToggle: $('modeToggle'), modeToggleLabel: $('modeToggleLabel'), remoteKeys: $('remoteKeys'), remoteScroll: $('remoteScroll'),
+    keyboardDock: $('keyboardDock'), kbdInput: $('kbdInput'), kbdDone: $('kbdDone'),
     toast: $('toast'),
   };
   const toolButtons = Array.from(document.querySelectorAll('.tool[data-tool]'));
+  const kbdModButtons = Array.from(document.querySelectorAll('[data-kbd-mod]'));
+  const kbdKeyButtons = Array.from(document.querySelectorAll('[data-kbd-key]'));
 
   const state = {
     token: '',
@@ -73,6 +91,9 @@
     lastPenY: 0.5,
     touches: new Map(),
     gesture: null,
+    remoteTool: 'point',
+    remote: null,
+    kbd: { open: false, ctrl: false, alt: false, shift: false, meta: false, composing: false },
 
     ring: { x: 0, y: 0, hasPos: false, visible: false, down: false },
     lastHoverAt: 0,
@@ -81,7 +102,7 @@
     pointerSeq: 0,
     lastPauseToastAt: 0,
 
-    settings: { touchDraws: false, hoverCursor: true, showRing: true, showStats: false, encryptStream: true },
+    settings: { touchDraws: false, hoverCursor: true, showRing: true, showStats: false, encryptStream: true, remoteMode: false },
     stats: { windowStart: performance.now(), windowCount: 0, windowBytes: 0, pps: 0, mbps: 0, full: 0, tiles: 0, lastPacketAt: 0 },
     toastTimer: 0,
     sheetOpen: false,
@@ -139,6 +160,7 @@
     els.optHover.setAttribute('aria-checked', String(state.settings.hoverCursor));
     els.optRing.setAttribute('aria-checked', String(state.settings.showRing));
     els.optStats.setAttribute('aria-checked', String(state.settings.showStats));
+    applyModeUi();
     applyRing();
     refreshHud();
     applyTrustUi();
@@ -769,6 +791,7 @@
     if (state.pen && state.ws && state.ws.readyState === WebSocket.OPEN) {
       sendPointerMessage('cancel', state.lastPenX, state.lastPenY, state.pen.button, 0, state.pen.pointerType);
     }
+    if (state.remote) cancelRemoteGesture(true);
     const ws = state.ws;
     state.ws = null;
     state.crypto = null;
@@ -1131,6 +1154,416 @@
     attemptConnect();
   }
 
+  // ---------- remote control mode ----------
+
+  function showRemotePauseToast() {
+    const now = performance.now();
+    if (now - state.lastPauseToastAt > 1600) {
+      state.lastPauseToastAt = now;
+      toast('Input is paused on the PC');
+    }
+  }
+
+  function updateViewportOffset() {
+    let lift = 0;
+    if (state.kbd.open && state.settings.remoteMode && window.visualViewport) {
+      const vv = window.visualViewport;
+      if (vv && Number.isFinite(vv.height) && vv.height > 0) {
+        lift = Math.max(0, Math.round(window.innerHeight - vv.height - (vv.offsetTop || 0)));
+      }
+    }
+    try { document.documentElement.style.setProperty('--kb-lift', lift + 'px'); } catch (_) {}
+  }
+
+  function updateKeyboardModifierUi() {
+    for (const btn of kbdModButtons) {
+      const name = btn.dataset.kbdMod;
+      const on = !!state.kbd[name];
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+  }
+
+  function clearRemoteModifiers() {
+    state.kbd.ctrl = false;
+    state.kbd.alt = false;
+    state.kbd.shift = false;
+    state.kbd.meta = false;
+    updateKeyboardModifierUi();
+  }
+
+  function applyModeUi() {
+    const remote = !!state.settings.remoteMode;
+    const kbdOpen = remote && !!state.kbd.open;
+    if (els.app) {
+      els.app.classList.toggle('remote-mode', remote);
+      els.app.classList.toggle('kbd-open', kbdOpen);
+      els.app.dataset.mode = remote ? 'remote' : 'tablet';
+    }
+    if (els.keyboardDock) els.keyboardDock.hidden = !kbdOpen;
+    if (els.modeToggleLabel) els.modeToggleLabel.textContent = remote ? 'Tablet' : 'Remote';
+    if (els.modeToggle) {
+      els.modeToggle.title = remote ? 'Switch to tablet drawing' : 'Switch to remote control';
+      els.modeToggle.setAttribute('aria-label', remote ? 'Switch to tablet drawing mode' : 'Switch to remote control mode');
+      els.modeToggle.setAttribute('aria-pressed', remote ? 'true' : 'false');
+    }
+    if (els.remoteKeys) {
+      const on = remote && state.kbd.open;
+      els.remoteKeys.classList.toggle('active', on);
+      els.remoteKeys.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    if (els.remoteScroll) {
+      const on = remote && state.remoteTool === 'scroll';
+      els.remoteScroll.classList.toggle('active', on);
+      els.remoteScroll.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    updateKeyboardModifierUi();
+    updateViewportOffset();
+  }
+
+  function setMode(remote) {
+    remote = !!remote;
+    if (!!state.settings.remoteMode === remote) return;
+    if (state.pen) finishPen('cancel', null);
+    if (state.remote) cancelRemoteGesture(true);
+    state.touches.clear();
+    state.gesture = null;
+    clearHoverQueue();
+    setRing(state.ring.x, state.ring.y, false, false);
+    if (!remote) setKeyboardOpen(false);
+    state.remoteTool = 'point';
+    state.settings.remoteMode = remote;
+    saveSettings();
+    applyModeUi();
+    scheduleLayout();
+    if (remote) {
+      toast('Tap to click · hold for right-click · drag to move', 2800);
+    }
+  }
+
+  function toggleRemoteScroll() {
+    if (!state.settings.remoteMode) return;
+    if (state.remote) cancelRemoteGesture(true);
+    state.touches.clear();
+    state.gesture = null;
+    state.remoteTool = state.remoteTool === 'scroll' ? 'point' : 'scroll';
+    applyModeUi();
+    toast(state.remoteTool === 'scroll'
+      ? 'Scroll: drag one finger to scroll'
+      : 'Touch: tap, hold for right-click, drag to move', 1700);
+  }
+
+  function resetKbdInputValue() {
+    if (!els.kbdInput) return;
+    els.kbdInput.value = KBD_SENTINEL;
+    try { els.kbdInput.setSelectionRange(KBD_SENTINEL.length, KBD_SENTINEL.length); } catch (_) {}
+  }
+
+  function keepKeyboardFocus() {
+    if (!state.kbd.open || !els.kbdInput) return;
+    if (document.activeElement === els.kbdInput) return;
+    try { els.kbdInput.focus({ preventScroll: true }); } catch (_) {}
+  }
+
+  function setKeyboardOpen(open) {
+    open = !!open && !!state.settings.remoteMode;
+    if (open && state.remote) {
+      cancelRemoteGesture(true);
+      state.touches.clear();
+      state.gesture = null;
+    }
+    if (state.kbd.open === open) {
+      if (open) { resetKbdInputValue(); keepKeyboardFocus(); }
+      applyModeUi();
+      return;
+    }
+    state.kbd.open = open;
+    state.kbd.ctrl = false;
+    state.kbd.alt = false;
+    state.kbd.shift = false;
+    state.kbd.meta = false;
+    state.kbd.composing = false;
+    if (!open) {
+      try { if (els.kbdInput) els.kbdInput.blur(); } catch (_) {}
+    }
+    // Unhide the dock before focusing so mobile browsers open the soft keyboard.
+    applyModeUi();
+    if (open) {
+      resetKbdInputValue();
+      try { els.kbdInput.focus({ preventScroll: true }); } catch (_) {}
+    }
+    scheduleLayout();
+  }
+
+  function sendRemoteKey(key, code, mods) {
+    if (!state.connected || !state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
+    if (!state.inputEnabled) { showRemotePauseToast(); return false; }
+    const name = String(key == null ? '' : key).slice(0, 32);
+    if (!name) return false;
+    const source = mods || state.kbd;
+    const modifiers = [];
+    if (source.ctrl) modifiers.push('ctrl');
+    if (source.alt) modifiers.push('alt');
+    if (source.shift) modifiers.push('shift');
+    if (source.meta) modifiers.push('meta');
+    const payload = { type: 'key', key: name, modifiers };
+    const codeName = String(code == null ? '' : code).slice(0, 32);
+    if (codeName) payload.code = codeName;
+    const ok = sendSocketJson(payload);
+    if (ok) clearRemoteModifiers();
+    return ok;
+  }
+
+  function sendRemoteText(text) {
+    if (!state.connected || !state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
+    if (!state.inputEnabled) { showRemotePauseToast(); return false; }
+    const clean = Array.from(String(text == null ? '' : text)).slice(0, MAX_TEXT_CHARS).join('');
+    if (!clean) return false;
+    const ok = sendSocketJson({ type: 'text', text: clean });
+    if (ok) clearRemoteModifiers();
+    return ok;
+  }
+
+  function sendScrollMessage(dx, dy) {
+    if (!state.connected || !state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
+    if (!state.inputEnabled) return false;
+    const x = clamp(Math.round(dx || 0), -MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
+    const y = clamp(Math.round(dy || 0), -MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
+    if (!x && !y) return true;
+    return sendSocketJson({ type: 'scroll', dx: x, dy: y });
+  }
+
+  function isSpecialKey(key) {
+    return Object.prototype.hasOwnProperty.call(SPECIAL_KEY_CODES, key) || /^F([1-9]|1[0-2])$/.test(key);
+  }
+
+  function codeForSpecialKey(key) {
+    if (SPECIAL_KEY_CODES[key]) return SPECIAL_KEY_CODES[key];
+    return /^F([1-9]|1[0-2])$/.test(key) ? key : '';
+  }
+
+  function handleRemoteKeyDown(ev) {
+    if (!state.kbd.open || state.kbd.composing) return;
+    if (ev.isComposing || ev.keyCode === 229) return;
+    const key = ev.key || '';
+    if (!key) return;
+    if (key === 'Control' || key === 'Shift' || key === 'Alt' || key === 'Meta' || key === 'OS' || key === 'AltGraph') return;
+    if (key === 'Dead' || key === 'Process' || key === 'Unidentified') return;
+    const merged = {
+      ctrl: !!(ev.ctrlKey || state.kbd.ctrl),
+      alt: !!(ev.altKey || state.kbd.alt),
+      shift: !!(ev.shiftKey || state.kbd.shift),
+      meta: !!(ev.metaKey || state.kbd.meta),
+    };
+    const named = isSpecialKey(key);
+    const shortcut = merged.ctrl || merged.alt || merged.meta;
+    if (named || shortcut || (state.kbd.shift && key.length === 1)) {
+      ev.preventDefault();
+      const code = ev.code || codeForSpecialKey(key);
+      sendRemoteKey(key, code, merged);
+    }
+  }
+
+  function handleRemoteBeforeInput(ev) {
+    if (!state.kbd.open || state.kbd.composing) return;
+    if (ev.inputType === 'insertLineBreak' || ev.inputType === 'insertParagraph') {
+      ev.preventDefault();
+      sendRemoteKey('Enter', 'Enter');
+    }
+  }
+
+  function handleRemoteInput() {
+    if (!state.kbd.open || !els.kbdInput) return;
+    if (state.kbd.composing) return;
+    const value = els.kbdInput.value || '';
+    const hadSentinel = value.indexOf(KBD_SENTINEL) !== -1;
+    const raw = value.split(KBD_SENTINEL).join('');
+    resetKbdInputValue();
+    if (raw) {
+      sendRemoteText(raw);
+    } else if (!hadSentinel) {
+      // The sentinel was deleted (soft-keyboard Backspace on an empty field).
+      sendRemoteKey('Backspace', 'Backspace');
+    }
+  }
+
+  function handleRemoteCompositionStart() {
+    if (!state.kbd.open) return;
+    state.kbd.composing = true;
+    if (els.kbdInput) els.kbdInput.value = '';
+  }
+
+  function handleRemoteCompositionEnd() {
+    if (!state.kbd.open) { state.kbd.composing = false; return; }
+    state.kbd.composing = false;
+    const value = (els.kbdInput && els.kbdInput.value) || '';
+    const raw = value.split(KBD_SENTINEL).join('');
+    resetKbdInputValue();
+    if (raw) sendRemoteText(raw);
+  }
+
+  function handleRemoteKeyboardFocus() {
+    if (!state.kbd.open || state.kbd.composing) return;
+    resetKbdInputValue();
+  }
+
+  function cancelRemoteGesture(sendCancel) {
+    const remote = state.remote;
+    if (!remote) return;
+    if (remote.timer) { clearTimeout(remote.timer); remote.timer = 0; }
+    if (sendCancel && remote.phase === 'drag') {
+      sendPointerMessage('cancel', remote.lastNormX, remote.lastNormY, 'left', 0, 'touch');
+    }
+    state.remote = null;
+    if (state.settings.showRing) setRing(state.ring.x, state.ring.y, false, false);
+  }
+
+  function sendRemoteDragMoves(ev, remote) {
+    let samples = [];
+    try {
+      if (typeof ev.getCoalescedEvents === 'function') samples = ev.getCoalescedEvents() || [];
+    } catch (_) { samples = []; }
+    if (!samples.length) samples = [ev];
+    if (samples.length > 12) samples = samples.slice(-12);
+    for (const sample of samples) {
+      const pt = pointFromEvent(sample, true);
+      if (!pt) continue;
+      remote.lastNormX = pt.x;
+      remote.lastNormY = pt.y;
+      sendPointerMessage('move', pt.x, pt.y, 'left', 0.5, 'touch');
+    }
+  }
+
+  function handleRemoteTouchDown(ev) {
+    ev.preventDefault();
+    // Palms and fingers never interfere while the Apple Pencil is drawing.
+    if (state.pen && !state.pen.isTouch) return;
+    if (state.pen && state.pen.isTouch) {
+      finishPen('cancel', null);
+      setRing(state.ring.x, state.ring.y, false, false);
+    }
+    if (state.remote) cancelRemoteGesture(true);
+    state.touches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    try { els.canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+    if (state.touches.size === 1) {
+      state.gesture = null;
+      if (!state.connected || !state.hasFull) return;
+      if (!state.inputEnabled) { showRemotePauseToast(); return; }
+      const pt = pointFromEvent(ev, true);
+      if (!pt) return;
+      if (state.remoteTool === 'scroll') {
+        state.remote = {
+          id: ev.pointerId, phase: 'scroll',
+          lastX: ev.clientX, lastY: ev.clientY, accumX: 0, accumY: 0, timer: 0,
+          startX: ev.clientX, startY: ev.clientY,
+          startNormX: pt.x, startNormY: pt.y, lastNormX: pt.x, lastNormY: pt.y,
+        };
+        if (state.settings.showRing) setRing(ev.clientX, ev.clientY, true, false);
+        return;
+      }
+      const remote = {
+        id: ev.pointerId, phase: 'pending',
+        startX: ev.clientX, startY: ev.clientY,
+        startNormX: pt.x, startNormY: pt.y, lastNormX: pt.x, lastNormY: pt.y,
+        timer: 0,
+      };
+      remote.timer = setTimeout(() => {
+        if (state.remote !== remote || remote.phase !== 'pending') return;
+        remote.timer = 0;
+        if (!state.connected || !state.inputEnabled) { cancelRemoteGesture(false); return; }
+        remote.phase = 'held';
+        sendPointerMessage('down', remote.startNormX, remote.startNormY, 'right', 0.5, 'touch');
+        sendPointerMessage('up', remote.startNormX, remote.startNormY, 'right', 0, 'touch');
+        try { if (navigator.vibrate) navigator.vibrate(14); } catch (_) {}
+        if (state.settings.showRing) setRing(state.ring.x, state.ring.y, true, true);
+        setTimeout(() => {
+          if (state.remote === remote && remote.phase === 'held' && state.settings.showRing) {
+            setRing(state.ring.x, state.ring.y, true, false);
+          }
+        }, 130);
+        toast('Right click', 900);
+      }, REMOTE_LONG_PRESS_MS);
+      state.remote = remote;
+      if (state.settings.showRing) setRing(ev.clientX, ev.clientY, true, false);
+      return;
+    }
+    if (state.touches.size >= 2) {
+      cancelRemoteGesture(true);
+      beginGesture();
+    }
+  }
+
+  function handleRemoteTouchMove(ev) {
+    ev.preventDefault();
+    state.touches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    const remote = state.remote;
+    if (!remote || remote.id !== ev.pointerId) {
+      if (state.gesture && state.touches.size >= 2) updateGesture();
+      return;
+    }
+    if (remote.phase === 'scroll') {
+      remote.accumX += remote.lastX - ev.clientX;
+      remote.accumY += remote.lastY - ev.clientY;
+      remote.lastX = ev.clientX;
+      remote.lastY = ev.clientY;
+      const nx = Math.trunc(remote.accumX / REMOTE_SCROLL_STEP_PX);
+      if (nx) {
+        remote.accumX -= nx * REMOTE_SCROLL_STEP_PX;
+        sendScrollMessage(nx, 0);
+      }
+      const ny = Math.trunc(remote.accumY / REMOTE_SCROLL_STEP_PX);
+      if (ny) {
+        remote.accumY -= ny * REMOTE_SCROLL_STEP_PX;
+        sendScrollMessage(0, -ny);
+      }
+      return;
+    }
+    if (remote.phase === 'pending') {
+      const dist = Math.hypot(ev.clientX - remote.startX, ev.clientY - remote.startY);
+      if (dist < REMOTE_DRAG_SLOP_PX) return;
+      if (remote.timer) { clearTimeout(remote.timer); remote.timer = 0; }
+      if (!state.connected || !state.inputEnabled || !state.hasFull) { cancelRemoteGesture(false); return; }
+      remote.phase = 'drag';
+      sendPointerMessage('down', remote.startNormX, remote.startNormY, 'left', 0.5, 'touch');
+      if (state.settings.showRing) setRing(ev.clientX, ev.clientY, true, true);
+      sendRemoteDragMoves(ev, remote);
+      return;
+    }
+    if (remote.phase === 'drag') {
+      if (state.settings.showRing) setRing(ev.clientX, ev.clientY, true, true);
+      sendRemoteDragMoves(ev, remote);
+    }
+  }
+
+  function handleRemoteTouchEnd(ev, cancelled) {
+    ev.preventDefault();
+    const hadTouch = state.touches.has(ev.pointerId);
+    state.touches.delete(ev.pointerId);
+    const remote = state.remote;
+    if (remote && remote.id === ev.pointerId) {
+      if (remote.timer) { clearTimeout(remote.timer); remote.timer = 0; }
+      const pt = cancelled ? null : pointFromEvent(ev, true);
+      const normX = pt ? pt.x : remote.lastNormX;
+      const normY = pt ? pt.y : remote.lastNormY;
+      // Clear the active gesture before releasing capture so a synchronous
+      // lostpointercapture cannot mistake this release for a cancel.
+      state.remote = null;
+      if (remote.phase === 'pending' && !cancelled) {
+        if (state.connected && state.inputEnabled && state.hasFull) {
+          sendPointerMessage('down', normX, normY, 'left', 0.5, 'touch');
+          sendPointerMessage('up', normX, normY, 'left', 0, 'touch');
+        } else if (!state.inputEnabled) {
+          showRemotePauseToast();
+        }
+      } else if (remote.phase === 'drag') {
+        sendPointerMessage(cancelled ? 'cancel' : 'up', normX, normY, 'left', 0, 'touch');
+      }
+      if (state.settings.showRing) setRing(state.ring.x, state.ring.y, false, false);
+    }
+    try { els.canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
+    if (!hadTouch) return;
+    if (state.touches.size >= 2) beginGesture(); else state.gesture = null;
+  }
+
   // ---------- pointer input ----------
 
   function pressureFromEvent(ev, down) {
@@ -1214,8 +1647,8 @@
     }
   }
   function cancelActivePenForPause() {
-    if (!state.pen) return;
-    finishPen('cancel', null);
+    if (state.pen) finishPen('cancel', null);
+    if (state.remote) cancelRemoteGesture(false);
     setRing(state.ring.x, state.ring.y, false, false);
   }
   function cancelTouchDrawIfAny() {
@@ -1289,13 +1722,22 @@
     const pts = twoTouchPoints();
     if (!pts) { state.gesture = null; return; }
     const [a, b] = pts;
+    const startX = (a.x + b.x) / 2;
+    const startY = (a.y + b.y) / 2;
     state.gesture = {
       startDist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
       startZoom: state.zoom,
       startPanX: state.panX,
       startPanY: state.panY,
-      startX: (a.x + b.x) / 2,
-      startY: (a.y + b.y) / 2,
+      startX,
+      startY,
+      lastX: startX,
+      lastY: startY,
+      accumX: 0,
+      accumY: 0,
+      // In remote mode at fit zoom there is nothing to pan, so a two-finger
+      // drag scrolls the PC; pinching past 1x switches to zoom/pan.
+      scrollMode: !!state.settings.remoteMode && state.zoom <= MIN_ZOOM + 0.001,
     };
   }
   function updateGesture() {
@@ -1308,6 +1750,28 @@
     const cx = (a.x + b.x) / 2;
     const cy = (a.y + b.y) / 2;
     const newZoom = clamp(g.startZoom * (dist / g.startDist), MIN_ZOOM, MAX_ZOOM);
+    if (g.scrollMode) {
+      // Generous hysteresis: sequential two-finger move events briefly change
+      // the finger distance too; only a clear pinch-out switches to zoom/pan.
+      if (newZoom <= MIN_ZOOM + 0.2) {
+        g.accumX += g.lastX - cx;
+        g.accumY += g.lastY - cy;
+        g.lastX = cx;
+        g.lastY = cy;
+        const nx = Math.trunc(g.accumX / REMOTE_SCROLL_STEP_PX);
+        if (nx) {
+          g.accumX -= nx * REMOTE_SCROLL_STEP_PX;
+          sendScrollMessage(nx, 0);
+        }
+        const ny = Math.trunc(g.accumY / REMOTE_SCROLL_STEP_PX);
+        if (ny) {
+          g.accumY -= ny * REMOTE_SCROLL_STEP_PX;
+          sendScrollMessage(0, -ny);
+        }
+        return;
+      }
+      g.scrollMode = false;
+    }
     const b0 = baseLayout();
     const s = newZoom / g.startZoom;
     state.zoom = newZoom;
@@ -1341,12 +1805,17 @@
 
   function onPointerDown(ev) {
     const ptype = ev.pointerType || 'mouse';
-    if (ptype === 'touch') { handleTouchDown(ev); return; }
+    if (ptype === 'touch') {
+      if (state.settings.remoteMode) handleRemoteTouchDown(ev);
+      else handleTouchDown(ev);
+      return;
+    }
     if (ptype === 'mouse' && ev.button !== 0) { ev.preventDefault(); return; }
     if (ptype === 'pen' && ev.button !== 0 && ev.button !== 5) return;
     ev.preventDefault();
     if (state.pen) return;
     if (state.touches.size > 0) { state.touches.clear(); state.gesture = null; }
+    if (state.remote) cancelRemoteGesture(true);
     clearHoverQueue();
     startPen(ev, { pointerType: ptype });
   }
@@ -1356,6 +1825,7 @@
     if (ptype === 'touch') {
       if (!state.touches.has(ev.pointerId)) return;
       ev.preventDefault();
+      if (state.settings.remoteMode) { handleRemoteTouchMove(ev); return; }
       state.touches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
       if (state.pen && state.pen.isTouch && state.pen.id === ev.pointerId) {
         updateRingFromEvent(ev, true);
@@ -1376,7 +1846,7 @@
     // Hover (mouse move without buttons, or Apple Pencil hover on supported iPads).
     if (ev.pointerType === 'touch') return;
     updateRingFromEvent(ev, false);
-    if (state.connected && state.inputEnabled && state.hasFull && state.settings.hoverCursor) {
+    if (state.connected && state.inputEnabled && state.hasFull && state.settings.hoverCursor && !state.remote) {
       sendHoverThrottled(ev);
     }
   }
@@ -1385,6 +1855,7 @@
     const ptype = ev.pointerType || '';
     if (ptype === 'touch') {
       ev.preventDefault();
+      if (state.settings.remoteMode) { handleRemoteTouchEnd(ev, cancelled); return; }
       state.touches.delete(ev.pointerId);
       if (state.pen && state.pen.isTouch && state.pen.id === ev.pointerId) {
         finishPen(cancelled ? 'cancel' : 'up', ev);
@@ -1407,6 +1878,17 @@
   }
 
   function onLostCapture(ev) {
+    if (state.remote && state.remote.id === ev.pointerId) {
+      const remote = state.remote;
+      if (remote.timer) clearTimeout(remote.timer);
+      state.remote = null;
+      state.touches.delete(ev.pointerId);
+      state.gesture = null;
+      if (remote.phase === 'drag') {
+        sendPointerMessage('cancel', remote.lastNormX, remote.lastNormY, 'left', 0, 'touch');
+      }
+      if (state.settings.showRing) setRing(state.ring.x, state.ring.y, false, false);
+    }
     if (!state.pen || state.pen.id !== ev.pointerId) return;
     const wasTouch = state.pen.isTouch;
     finishPen('cancel', null);
@@ -1422,10 +1904,18 @@
       try { els.canvas.releasePointerCapture(state.pen.id); } catch (_) {}
     }
     state.pen = null;
+    if (state.remote) cancelRemoteGesture(false);
     state.touches.clear();
     state.gesture = null;
     clearHoverQueue();
     state.inputEnabled = true;
+    state.kbd.ctrl = false;
+    state.kbd.alt = false;
+    state.kbd.shift = false;
+    state.kbd.meta = false;
+    state.kbd.composing = false;
+    if (state.kbd.open) setKeyboardOpen(false);
+    updateKeyboardModifierUi();
     state.ring.visible = false;
     state.ring.down = false;
     applyRing();
@@ -1443,6 +1933,10 @@
     }
   }
   function openSettings() {
+    if (state.kbd.open) setKeyboardOpen(false);
+    if (state.remote) cancelRemoteGesture(true);
+    state.touches.clear();
+    state.gesture = null;
     state.sheetOpen = true;
     els.settingsBackdrop.hidden = false;
     els.settingsSheet.classList.add('open');
@@ -1586,6 +2080,37 @@
     els.doneSettings.addEventListener('click', closeSettings);
     els.settingsBackdrop.addEventListener('click', closeSettings);
     els.fullscreenBtn.addEventListener('click', toggleFullscreen);
+    if (els.modeToggle) els.modeToggle.addEventListener('click', () => setMode(!state.settings.remoteMode));
+    if (els.remoteScroll) els.remoteScroll.addEventListener('click', toggleRemoteScroll);
+    if (els.remoteKeys) els.remoteKeys.addEventListener('click', () => setKeyboardOpen(!state.kbd.open));
+    if (els.kbdDone) els.kbdDone.addEventListener('click', () => setKeyboardOpen(false));
+    for (const btn of kbdModButtons) {
+      btn.addEventListener('mousedown', (ev) => ev.preventDefault());
+      btn.addEventListener('click', () => {
+        const name = btn.dataset.kbdMod;
+        if (name !== 'ctrl' && name !== 'alt' && name !== 'shift' && name !== 'meta') return;
+        state.kbd[name] = !state.kbd[name];
+        updateKeyboardModifierUi();
+        keepKeyboardFocus();
+      });
+    }
+    for (const btn of kbdKeyButtons) {
+      btn.addEventListener('mousedown', (ev) => ev.preventDefault());
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.kbdKey || '';
+        if (!key) return;
+        sendRemoteKey(key, btn.dataset.kbdCode || codeForSpecialKey(key), null);
+        keepKeyboardFocus();
+      });
+    }
+    if (els.kbdInput) {
+      els.kbdInput.addEventListener('keydown', handleRemoteKeyDown);
+      els.kbdInput.addEventListener('beforeinput', handleRemoteBeforeInput);
+      els.kbdInput.addEventListener('input', handleRemoteInput);
+      els.kbdInput.addEventListener('compositionstart', handleRemoteCompositionStart);
+      els.kbdInput.addEventListener('compositionend', handleRemoteCompositionEnd);
+      els.kbdInput.addEventListener('focus', handleRemoteKeyboardFocus);
+    }
     els.disconnectBtn.addEventListener('click', () => {
       abortSocket();
       storageRemove(TOKEN_KEY);
@@ -1620,7 +2145,8 @@
     window.addEventListener('resize', scheduleLayout);
     window.addEventListener('orientationchange', () => setTimeout(scheduleLayout, 120));
     if (window.visualViewport) {
-      window.visualViewport.addEventListener('resize', scheduleLayout);
+      window.visualViewport.addEventListener('resize', () => { updateViewportOffset(); scheduleLayout(); });
+      window.visualViewport.addEventListener('scroll', updateViewportOffset);
     }
     document.addEventListener('fullscreenchange', scheduleLayout);
     document.addEventListener('webkitfullscreenchange', scheduleLayout);

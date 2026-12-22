@@ -242,6 +242,27 @@ pub enum ClientMessage {
         #[serde(default)]
         seq: Option<u64>,
     },
+    /// Remote-control keyboard key tap or shortcut. `key` is the logical key
+    /// name (e.g. `Enter`, `ArrowLeft`, `c`), `code` the optional physical
+    /// `KeyboardEvent.code` (e.g. `KeyC`), and `modifiers` a list of
+    /// `ctrl`/`alt`/`shift`/`meta` flags active for this key.
+    Key {
+        key: String,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    /// Literal Unicode text typed from the remote keyboard.
+    Text { text: String },
+    /// Mouse wheel scroll in whole notches: positive `dy` scrolls up, positive
+    /// `dx` scrolls right. Missing axes default to zero.
+    Scroll {
+        #[serde(default)]
+        dx: Option<i32>,
+        #[serde(default)]
+        dy: Option<i32>,
+    },
     /// Application-level ping; echoed back with a pong.
     Ping { t: f64 },
     /// Ask the PC to remember this browser as a trusted device. The reply is
@@ -444,6 +465,44 @@ mod tests {
                 pressure: Some(0.8),
                 pointer: Some("pen".into()),
                 seq: Some(12),
+            }
+        );
+        let key: ClientMessage = serde_json::from_str(
+            r#"{"type":"key","key":"c","code":"KeyC","modifiers":["ctrl","shift"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            key,
+            ClientMessage::Key {
+                key: "c".into(),
+                code: Some("KeyC".into()),
+                modifiers: vec!["ctrl".into(), "shift".into()],
+            }
+        );
+        let key_defaults: ClientMessage =
+            serde_json::from_str(r#"{"type":"key","key":"Enter"}"#).unwrap();
+        assert_eq!(
+            key_defaults,
+            ClientMessage::Key {
+                key: "Enter".into(),
+                code: None,
+                modifiers: Vec::new(),
+            }
+        );
+        let text: ClientMessage =
+            serde_json::from_str(r#"{"type":"text","text":"hello"}"#).unwrap();
+        assert_eq!(
+            text,
+            ClientMessage::Text {
+                text: "hello".into()
+            }
+        );
+        let scroll: ClientMessage = serde_json::from_str(r#"{"type":"scroll","dy":-2}"#).unwrap();
+        assert_eq!(
+            scroll,
+            ClientMessage::Scroll {
+                dx: None,
+                dy: Some(-2)
             }
         );
         let p: ClientMessage = serde_json::from_str(r#"{"type":"ping","t":1.5}"#).unwrap();

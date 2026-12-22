@@ -3,7 +3,7 @@
 PencilBridge is built around a shared core (capture loop, `ChangeMap`/`FrameHub`,
 TurboJPEG stream encoder, PPTD scheduler, axum server, embedded PWA, Rune desktop
 UI and tray) with small OS-specific backends for display enumeration, screen
-capture and mouse input.
+capture and mouse/keyboard input.
 
 ## Support matrix
 
@@ -12,8 +12,10 @@ capture and mouse input.
 | Desktop app / tray / single-instance | Rune + Win32 tray | Rune + D-Bus tray (desktop portal; needs a session bus) | Rune where supported |
 | Display enumeration | Win32 `EnumDisplayMonitors`, per-monitor DPI aware | RandR 1.5 monitor objects; falls back to the X screen root | Placeholder 1920×1080 monitor |
 | Screen capture | Pooled top-down DIB sections: `BitBlt` + cursor composite direct into mapped pixels, no `GetDIBits` copy, two-surface pool, zero per-frame heap allocation in the native hot path | X11 `GetImage` of the root window per monitor; TrueColor 16/32 bpp conversion to BGRA (fast path for standard 32-bit BGRX). Allocates a fresh image buffer per captured frame | Placeholder returns a clear error |
-| Mouse input injection | `SendInput` absolute pointer over the whole virtual desktop | XTest extension (`XTestFakeInput`) absolute root coordinates | Placeholder reports "not implemented" |
+| Pointer/wheel input injection | `SendInput` absolute pointer over the whole virtual desktop + wheel | XTest extension (`XTestFakeInput`) absolute root coordinates + buttons 4–7 | Placeholder reports "not implemented" |
+| Keyboard input injection | `SendInput` virtual keys/shortcuts + `KEYEVENTF_UNICODE` text | XTest key events via current keymap + spare-keycode remap for Unicode text | Placeholder reports "not implemented" |
 | Cursor in stream | Composited by GDI | Not composited yet | — |
+| Cursor hot-tile focus | Visible cursor from `GetCursorInfo`, read-only | Root pointer from X11 `QueryPointer`, read-only | Inactive (no cursor focus) |
 | Native Wayland | — | Not yet (XWayland only: capture sees X11 clients; use an X11 session for full-desktop capture and input) | — |
 | Working-set trim on idle sleep | `EmptyWorkingSet` | No-op (normal page reclaim) | No-op |
 | X11 integration tests | — | Opt-in via `PENCILBRIDGE_X11_TESTS=1` on an isolated Xvfb display | — |
@@ -32,10 +34,15 @@ shared config dir (`%APPDATA%\PencilBridge` on Windows,
 `tls/ca-key.pem` (0600 on Unix). No OS TLS store or native crypto backend is
 required; the QR pre-shared secret and PIN salt exist only in process memory.
 Latency features are shared too: pointer input wakes the capture thread
-immediately (4 ms minimum spacing while samples are fresh, then backoff),
-downscaled tile updates crop-resize only dirty destination tiles, each
-WebSocket reader is decoupled from its stream writer, and the TLS listener sets
-`TCP_NODELAY` on accepted sockets before the rustls handshake.
+immediately (4 ms minimum spacing while pen samples or cursor movement are
+fresh, then backoff), the capture thread samples the real OS cursor every 8 ms
+while a client is connected so mouse motion on a static screen wakes capture,
+hot tiles are scored against both the pen and the real cursor (both
+extrapolated 60 ms ahead), downscaled tile updates crop-resize only dirty
+destination tiles, each WebSocket reader is decoupled from its stream writer,
+and the TLS listener sets `TCP_NODELAY` on accepted sockets before the rustls
+handshake. Remote-control `key`/`text`/`scroll` messages go through the same
+InputHub and pause switch as pointer input.
 
 ### Linux backend details and current limits
 
@@ -61,8 +68,17 @@ WebSocket reader is decoupled from its stream writer, and the TLS listener sets
   the Windows GDI pool. The shared capture loop still only publishes changed
   frames and uses the same pacing/idle-sleep rules.
 - **Cursor:** X11 root capture does not include the pointer; the tablet shows
-  the pointer only when an application draws a cursor. XFixes cursor
-  compositing is a possible follow-up.
+  the pointer only when an application draws a cursor. Cursor-hot scheduling
+  still works because `CaptureSession::cursor_position()` queries the root
+  pointer with `QueryPointer` and maps it into the monitor rectangle. XFixes
+  cursor compositing is a possible follow-up.
+- **Keyboard/scroll injection:** XTest uses the current X server keymap. Browser
+  `code` values resolve to keysyms (named/navigation keys, letters, digits,
+  US-layout punctuation, F1–F24) and modifiers are pressed around the key via
+  their keymap keycodes. Literal text uses an existing level-0/1 keymap entry
+  when available; other characters temporarily remap a spare keycode,
+  press/release it, and restore the mapping. Wheel notches map to X buttons
+  4/5 (vertical) and 6/7 (horizontal).
 - **WSL2 note:** default WSLg mounts `/tmp/.X11-unix` read-only, so a locally
   started `Xvfb` cannot create a Unix socket there. Start Xvfb with TCP and use
   `DISPLAY=127.0.0.1:99` (with `-listen tcp -ac`) for the opt-in tests, as
@@ -80,9 +96,16 @@ WebSocket reader is decoupled from its stream writer, and the TLS listener sets
   allocating a third surface.
 - Display enumeration uses per-monitor DPI awareness v2 and sorts displays
   primary first, then left-to-right/top-to-bottom.
-- Input uses `SendInput` with `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
+- Pointer input uses `SendInput` with `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
   normalized across the virtual desktop. Event flag values in common code
   match the Windows constants so the backend passes them straight through.
+  Wheel input uses `MOUSEEVENTF_WHEEL`/`MOUSEEVENTF_HWHEEL` (120 units per
+  notch). Keyboard shortcuts/keys use virtual keys with modifier down/key/up
+  batches (extended-key flag for navigation keys); literal text uses
+  `KEYEVENTF_UNICODE` code units, with newlines/tabs mapped to Enter/Tab.
+- Cursor focus calls `GetCursorInfo` in the capture session for a visible
+  cursor hotspot; it is read-only and matches what GDI composites into the
+  stream.
 - Working set is trimmed with `EmptyWorkingSet` after idle sleep or hidden
   capture parking.
 
@@ -113,6 +136,9 @@ impl CaptureSession {
     pub fn new(monitor: &MonitorInfo) -> Result<Self, String>;
     /// Capture one frame. Ok(None) means "busy, skip this tick" (optional backpressure).
     pub fn capture(&self) -> Result<Option<Arc<CapturedBuffer>>, String>;
+    /// Current visible OS cursor position in virtual-screen pixels, read-only
+    /// (None when hidden/unavailable). Used for cursor-hot scheduling.
+    pub fn cursor_position(&self) -> Option<(i32, i32)>;
 }
 ```
 
@@ -127,8 +153,13 @@ outside the backend file; shared code only sees `bytes()` behind an `Arc`.
 pub fn default_sink() -> Arc<dyn MouseSink>;
 ```
 
-`MouseSink` has `send(&self, events: &[MouseEvent]) -> Result<(), String>` and
-`virtual_screen(&self) -> (i32, i32, i32, i32)` (left, top, width, height). A
+`MouseSink` (the platform input backend trait) requires
+`send(&self, events: &[MouseEvent]) -> Result<(), String>` and
+`virtual_screen(&self) -> (i32, i32, i32, i32)` (left, top, width, height). It
+also has optional `send_key(&KeyInput)`, `send_text(&str)` and
+`send_scroll(dx, dy)` methods; their defaults return a clear error for
+backends without keyboard/wheel support. `KeyInput` carries the browser
+`key`, optional physical `code`, and ctrl/alt/shift/meta booleans. A
 `MouseEvent` carries `flags: u32`, `dx: i32`, `dy: i32`. Flags are portable
 constants in `src/input.rs`:
 

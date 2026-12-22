@@ -973,7 +973,17 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
             }
         }
         let pen = shared.input.pen_snapshot();
+        let cursor = shared.input.cursor_snapshot();
         let focus = PenFocus::from_normalized(pen.active, pen.x, pen.y, pen.vx, pen.vy, sw, sh);
+        let cursor_focus = PenFocus::from_normalized(
+            cursor.active,
+            cursor.x,
+            cursor.y,
+            cursor.vx,
+            cursor.vy,
+            sw,
+            sh,
+        );
         let plan: FramePlan = if force_full {
             FramePlan {
                 full: true,
@@ -983,6 +993,7 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
             let allow_full = full_frame_due(last_full_at, Instant::now());
             let plan_ctx = PlanContext {
                 focus,
+                cursor: cursor_focus,
                 full_ratio: if allow_full {
                     quality.full_ratio()
                 } else {
@@ -1174,7 +1185,7 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
                 true
             };
             if pool_ready {
-                let tick_ms = if pen.active {
+                let tick_ms = if crate::capture::pointer_input_fresh(&shared) {
                     quality.active_interval_ms()
                 } else {
                     quality.idle_interval_ms()
@@ -1556,6 +1567,62 @@ mod tests {
         })
         .expect("full frame after broad change");
         assert!(next_full.seq > second.seq);
+
+        shared.shutdown();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn pipeline_prioritises_tiles_near_the_system_cursor() {
+        let (w, h) = (512u32, 256u32); // native at Balanced: 4x2 tiles
+        let monitor = test_monitor(w, h);
+        let shared = AppShared::new_live(
+            vec![monitor.clone()],
+            "TESTAB".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Balanced,
+            0,
+            false,
+        );
+        let mut rx = shared.stream_tx.subscribe();
+        let pipe_shared = shared.clone();
+        let handle = std::thread::spawn(move || run_pipeline(pipe_shared));
+
+        let mut frame = solid_bgra(w, h, [10, 20, 30, 255]);
+        shared.frames.publish(w, h, frame.clone());
+        let _full = recv_until(&mut rx, Duration::from_secs(2), |p| {
+            matches!(p, PacketView::Full { .. })
+        })
+        .expect("initial full frame");
+
+        // Synthesize a cursor at the bottom-right tile (tile 7); no OS input.
+        assert!(
+            shared
+                .input
+                .update_cursor_position(&monitor, Some((500, 250)))
+        );
+        // Change the far top-left tile 0 and the cursor tile 7. The cursor
+        // tile must be hot and arrive first even with no tablet pointer.
+        fill_rect(&mut frame, w, 8, 8, 8, 8, [240, 240, 240, 255]);
+        fill_rect(&mut frame, w, 480, 232, 8, 8, [240, 40, 40, 255]);
+        shared.frames.publish(w, h, frame);
+        let first = recv_until(&mut rx, Duration::from_secs(2), |p| {
+            matches!(p, PacketView::Tile { .. })
+        })
+        .expect("first tile");
+        let second = recv_until(&mut rx, Duration::from_secs(2), |p| {
+            matches!(p, PacketView::Tile { .. })
+        })
+        .expect("second tile");
+        let index_of = |p: &Arc<EncodedPacket>| match parse_packet(p.bytes.as_ref()) {
+            Some(PacketView::Tile { index, .. }) => index,
+            _ => panic!("expected tile"),
+        };
+        assert_eq!(index_of(&first), 7, "cursor tile must arrive first");
+        assert_eq!(index_of(&second), 0, "far background tile follows");
+        assert_eq!(first.hot_tiles, 1);
+        assert_eq!(second.hot_tiles, 0);
 
         shared.shutdown();
         handle.join().unwrap();
