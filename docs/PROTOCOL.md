@@ -151,8 +151,10 @@ N+1..N+16   Poly1305 tag
 - The browser only uses `/ws?e=1&v=2` when **Encrypt stream** is on, `/health`
   advertises `e2e: true`, and `/crypto.js` loaded. Otherwise it uses the
   existing plaintext URL and protocol.
-- `hello` still advertises `width`/`height`/`monitor`, and `v=2` still
-  advertises band-frame support on encrypted connections.
+- `hello` still advertises `width`/`height`/`monitor` plus `mode`, `monitors`
+  and `native_touch`; `display` broadcasts and `display`/`touch` requests are
+  encrypted records like any other control message, and `v=2` still advertises
+  band-frame support on encrypted connections.
 - A stale QR secret fails with `bad_credential` and the client clears it and
   retries with the typed-code Argon2id mode. A rejected trusted-device key id
   clears the stored device token and falls back to the pairing code. Wrong PIN
@@ -172,10 +174,21 @@ N+1..N+16   Poly1305 tag
    the encrypted transport is active):
    ```json
    { "type": "hello", "version": "0.1.0", "protocol": 1,
-     "width": 1920, "height": 1080, "monitor": 0 }
+     "width": 1920, "height": 1080, "monitor": 0, "mode": "single",
+     "monitors": [
+       { "index": 0, "label": "Display 1", "width": 1920, "height": 1080, "primary": true }
+     ],
+     "native_touch": true }
    ```
    `protocol` is the control-message version (currently `1`). `width`/`height`
-   are the configured stream dimensions for the selected monitor and preset.
+   are the configured stream dimensions for the active canvas and preset;
+   `mode` is `single` or `side_by_side`, and `monitor` is the selected display
+   index in `single` mode (the last selected monitor while side by side).
+   `monitors` lists every enumerated display with its physical pixel size,
+   primary flag and UI label. `native_touch` is `true` only when the PC input
+   backend can inject native multi-touch contacts (Windows). Older servers omit
+   the new fields; the PWA treats a missing `native_touch` as `false` and
+   missing `mode`/`monitors` as a single unnamed display.
 3. **Frame bands (`v=2`):** when the query parameter `v` parses to `>= 2`, the
    client advertises that it understands **Band** full frames (packet type 3).
    The server emits band frames only while **every** connected client advertised
@@ -285,17 +298,79 @@ Pointer input:
   "pressure": 0.0, "pointer": "pen|mouse|touch", "seq": 1 }
 ```
 
-`x`/`y` are normalized (`0..1`) across the selected monitor and are clamped;
-the server maps them to that monitor's pixel rectangle and to the platform's
-absolute mouse coordinates. `button`, `pressure`, `pointer` and `seq` are
-optional; unknown or malformed JSON is ignored. Any `down` while another button
-is held releases the old button first, and disconnecting a client releases a
-button it owns. `hover` never moves a pointer during an active press. After
-handling a pointer message the server immediately wakes the capture thread; while
-pointer samples are fresh (pen sample ≤24 ms old, or real OS cursor movement
-≤32 ms old) capture uses a 4 ms minimum spacing, then backs off to the preset
-cadence. While a client is connected the capture thread also polls the real OS
-cursor every 8 ms so mouse motion on a static screen wakes capture immediately.
+`x`/`y` are normalized (`0..1`) across the active stream canvas and are
+clamped. In `single` mode the whole stream maps to the selected monitor; in
+`side_by_side` mode the server maps the point through the panel whose stream
+rectangle contains it (points on the black padding below a shorter display clamp
+into that display's physical bounds) and then to the platform's absolute mouse
+coordinates. Pen and cursor focus tracking stays normalized over the composite
+canvas. `button`, `pressure`, `pointer` and `seq` are optional; unknown or
+malformed JSON is ignored. Any `down` while another button is held releases the
+old button first, and disconnecting a client releases a button it owns. `hover`
+never moves a pointer during an active press. After handling a pointer message
+the server immediately wakes the capture thread; while pointer samples are fresh
+(pen sample ≤24 ms old, or real OS cursor movement ≤32 ms old) capture uses a
+4 ms minimum spacing, then backs off to the preset cadence. While a client is
+connected the capture thread also polls the real OS cursor every 8 ms so mouse
+motion on a static screen wakes capture immediately.
+
+Native touch (Windows; clients only when `hello.native_touch` is `true`):
+
+```json
+{ "type": "touch", "action": "down|move|up|cancel",
+  "points": [ { "id": 1, "x": 0.25, "y": 0.75, "pressure": 0.6 } ] }
+```
+
+Used by Remote mode when the PC advertises native touch. `points` is the full
+snapshot of contacts involved in that action: `down` carries the newly added
+contact(s) (plus any continuing ones), `move` carries every active contact,
+and `up`/`cancel` carry the ending and any remaining contacts. An empty
+`points` array is accepted only for `cancel`, which lifts all contacts owned by
+the client. `id` is a client-chosen contact id (`u32`); `x`/`y` are normalized
+over the stream canvas and map through the side-by-side panel geometry to
+physical desktop pixels; `pressure` (optional, default `0.5`) is clamped to
+`0..1`. At most 10 contacts are tracked; extra points are ignored. The server
+allocates backend contact slots (0..9), sends one complete
+`MouseSink::send_touch` frame per message (every active contact present, ending
+contacts marked `Up`/`Cancel`), and uses the first point to update the pen
+focus and wake capture. While input is paused, on client disconnect and on a
+display/mode change the server lifts all active contacts with a synthetic
+up/cancel frame. Touch honours the same pause switch as other input and never
+injects mouse or wheel events. Backends without native touch
+(`native_touch: false`, e.g. Linux XTest) are not sent `touch` messages by the
+PWA, which keeps mouse/wheel fallback gestures instead.
+
+Display selection:
+
+```json
+{ "type": "display", "mode": "single", "monitor": 1 }
+{ "type": "display", "mode": "side_by_side" }
+```
+
+`display` is accepted from any authenticated connection and changes the
+server-global display selection shared by all clients. `mode` is optional and
+accepts `single` or `side_by_side`; `monitor` is a zero-based display index
+(ignored in `side_by_side`, and selecting a valid monitor together with
+`single` or no mode leaves side-by-side mode). Unknown mode strings or
+out-of-range monitor indices are ignored without changing state or waking
+capture. A real change releases held mouse buttons and touch contacts, resets
+cursor-focus history, requests a fresh full frame, and broadcasts the new state
+to every client (including the sender):
+
+```json
+{ "type": "display", "mode": "side_by_side", "monitor": 0,
+  "width": 1920, "height": 720,
+  "monitors": [ { "index": 0, "label": "Display 1", "width": 1920, "height": 1080, "primary": true },
+                { "index": 1, "label": "Display 2", "width": 1280, "height": 720, "primary": false } ] }
+```
+
+`width`/`height` are the new stream dimensions (the composite fits the same
+preset/1080p box as a single monitor; the example is 1920×1080 + 1280×720 at
+the Balanced preset). Side-by-side layout sorts displays by physical desktop
+`(x, y, index)` left to right, top-aligns them, uses width = sum of panel
+widths and height = max panel height, and fills the area below shorter displays
+with opaque black. The next complete frame carries the new canvas dimensions;
+the browser resets zoom/pan when dimensions change.
 
 Remote-control keyboard (used by Remote mode; works over plaintext and `e=1`):
 
@@ -327,7 +402,8 @@ scrolls right; omitted axes default to zero):
 
 The server clamps each axis to ±20 notches per message. Windows injects
 `MOUSEEVENTF_WHEEL`/`MOUSEEVENTF_HWHEEL` (120 units per notch); Linux XTest
-clicks buttons 4/5 (up/down) and 6/7 (left/right).
+clicks buttons 4/5 (up/down) and 6/7 (left/right). The PWA uses this message for
+the fallback Scroll tool and two-finger scroll when `native_touch` is `false`.
 
 
 Application ping:
@@ -427,7 +503,10 @@ active focus.
 preset box (including 4K or 1440p displays) is downscaled to fit with Lanczos3;
 tile updates on downscaled streams resize only the dirty destination tiles from
 source crops, which produces the same pixels as a full-frame resize (covered by
-a unit test). A 16:10 display at 1080p height becomes 1728×1080.
+a unit test). A 16:10 display at 1080p height becomes 1728×1080. In side-by-side
+mode the top-aligned composite (sum of display widths × max display height) is
+the source canvas and is fitted by the same rules, so e.g. two 1920×1080
+displays in the 1440×810 Balanced preset stream as 1440×405.
 
 ## Compatibility notes
 

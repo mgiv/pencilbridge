@@ -24,6 +24,7 @@ use turbojpeg::{Compressor, OutputBuf, PixelFormat, Subsamp};
 
 use crate::app::{AppShared, fit_dimensions};
 use crate::capture::{ChangeMap, RawFrame, StreamWork};
+use crate::monitors::DisplayMode;
 use crate::protocol::{encode_band_packet, encode_full_packet, encode_tile_packet};
 use crate::scheduler::{
     FoveatedScheduler, FramePlan, PenFocus, PlanContext, PlannedTile, Tile, TileGrid,
@@ -705,7 +706,7 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
     let mut pending_keyframe = false;
     let mut last_full_at: Option<Instant> = None;
     let mut had_clients = false;
-    let mut config_key: (usize, u8) = (usize::MAX, 255);
+    let mut config_key: (DisplayMode, usize, u8) = (DisplayMode::Single, usize::MAX, 255);
     let mut grid: Option<TileGrid> = None;
     let mut scheduler = FoveatedScheduler::new(0);
     let mut work_buf: Vec<u8> = Vec::new();
@@ -735,7 +736,7 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
             pending_keyframe = false;
             last_full_at = None;
             had_clients = false;
-            config_key = (usize::MAX, 255);
+            config_key = (DisplayMode::Single, usize::MAX, 255);
             scheduler = FoveatedScheduler::new(0);
             stats = StatsWindow::new();
             crate::app::trim_working_set();
@@ -817,7 +818,7 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
                 has_sent = false;
                 pending_keyframe = false;
                 last_full_at = None;
-                config_key = (usize::MAX, 255);
+                config_key = (DisplayMode::Single, usize::MAX, 255);
                 scheduler = FoveatedScheduler::new(0);
                 stats = StatsWindow::new();
                 shared.stream_fps_x10.store(0, Ordering::Relaxed);
@@ -833,20 +834,21 @@ pub fn run_pipeline(shared: Arc<AppShared>) {
         had_clients = true;
 
         let quality = shared.current_quality();
-        let Some(monitor) = shared.current_monitor() else {
+        let Some(layout) = shared.current_layout() else {
             continue;
         };
-        if raw.width != monitor.width || raw.height != monitor.height {
-            // Stale frame from the previously selected display.
+        if raw.width != layout.width || raw.height != layout.height {
+            // Stale frame from the previously selected display/mode.
             continue;
         }
         let (sw, sh) = fit_dimensions(
-            monitor.width,
-            monitor.height,
+            layout.width,
+            layout.height,
             quality.max_width(),
             quality.max_height(),
         );
-        let key = (monitor.index, quality as u8);
+        let (mode, selected_monitor) = shared.display_signature();
+        let key = (mode, selected_monitor, quality as u8);
         let grid_mismatch = grid
             .as_ref()
             .is_none_or(|g| g.width != sw || g.height != sh);
@@ -1567,6 +1569,89 @@ mod tests {
         })
         .expect("full frame after broad change");
         assert!(next_full.seq > second.seq);
+
+        shared.shutdown();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn pipeline_switches_between_single_and_side_by_side_canvases() {
+        let left = crate::monitors::MonitorInfo {
+            index: 0,
+            device: "LEFT".into(),
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 180,
+            primary: true,
+        };
+        let right = crate::monitors::MonitorInfo {
+            index: 1,
+            device: "RIGHT".into(),
+            x: 320,
+            y: 0,
+            width: 320,
+            height: 360,
+            primary: false,
+        };
+        let shared = AppShared::new_live(
+            vec![left, right],
+            "TESTAB".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Balanced,
+            0,
+            false,
+        );
+        let mut rx = shared.stream_tx.subscribe();
+        let pipe_shared = shared.clone();
+        let handle = std::thread::spawn(move || run_pipeline(pipe_shared));
+
+        shared
+            .frames
+            .publish(320, 180, solid_bgra(320, 180, [10, 20, 30, 255]));
+        let first = recv_until(&mut rx, Duration::from_secs(2), |p| {
+            matches!(p, PacketView::Full { .. })
+        })
+        .expect("single-display full frame");
+        match parse_packet(first.bytes.as_ref()) {
+            Some(PacketView::Full { width, height, .. }) => assert_eq!((width, height), (320, 180)),
+            other => panic!("unexpected packet: {other:?}"),
+        }
+
+        // Switch to side-by-side: the 640x360 composite becomes a 640x360 full frame.
+        shared.set_side_by_side(true);
+        shared
+            .frames
+            .publish(640, 360, solid_bgra(640, 360, [40, 50, 60, 255]));
+        let side = recv_until(&mut rx, Duration::from_secs(2), |p| {
+            matches!(p, PacketView::Full { .. })
+        })
+        .expect("side-by-side full frame");
+        match parse_packet(side.bytes.as_ref()) {
+            Some(PacketView::Full { width, height, .. }) => {
+                assert_eq!((width, height), (640, 360))
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+        assert_eq!(shared.stream_dimensions(), (640, 360));
+
+        // Selecting the portrait right monitor returns to a single 320x360 stream.
+        shared.set_monitor(1);
+        shared
+            .frames
+            .publish(320, 360, solid_bgra(320, 360, [70, 80, 90, 255]));
+        let picked = recv_until(&mut rx, Duration::from_secs(2), |p| {
+            matches!(p, PacketView::Full { .. })
+        })
+        .expect("selected monitor full frame");
+        match parse_packet(picked.bytes.as_ref()) {
+            Some(PacketView::Full { width, height, .. }) => {
+                assert_eq!((width, height), (320, 360))
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+        assert!(picked.seq > side.seq);
 
         shared.shutdown();
         handle.join().unwrap();

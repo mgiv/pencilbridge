@@ -16,7 +16,9 @@
   const REMOTE_SCROLL_STEP_PX = 36;
   const MAX_TEXT_CHARS = 1024;
   const MAX_SCROLL_NOTCHES = 20;
+  const MAX_NATIVE_TOUCH_CONTACTS = 10;
   const KBD_SENTINEL = '\u200B';
+  const NO_MODIFIERS = { ctrl: false, alt: false, shift: false, meta: false };
   const SPECIAL_KEY_CODES = {
     Enter: 'Enter', Backspace: 'Backspace', Tab: 'Tab', Escape: 'Escape',
     Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End',
@@ -32,6 +34,8 @@
     app: $('app'), stage: $('stage'), viewport: $('viewport'), canvas: $('screen'),
     emptyHint: $('emptyHint'), emptyHintText: $('emptyHintText'), ring: $('ring'),
     pauseChip: $('pauseChip'), statusPill: $('statusPill'), statusText: $('statusText'),
+    screenChip: $('screenChip'), screenChipLabel: $('screenChipLabel'), screenBackdrop: $('screenBackdrop'),
+    screenMenu: $('screenMenu'), screenOptions: $('screenOptions'),
     toolbar: $('toolbar'), zoomOut: $('zoomOut'), zoomIn: $('zoomIn'), zoomFit: $('zoomFit'), zoomReadout: $('zoomReadout'),
     openSettings: $('openSettings'), fullscreenBtn: $('fullscreenBtn'), stats: $('stats'),
     connect: $('connect'), connectForm: $('connectForm'), codeInput: $('codeInput'), connectError: $('connectError'), connectBtn: $('connectBtn'),
@@ -68,7 +72,11 @@
     lastPongAt: 0,
     rtt: null,
     inputEnabled: true,
+    nativeTouch: false,
     wakeLock: null,
+
+    display: { mode: 'single', monitor: 0, monitors: [], width: 1280, height: 800 },
+    screenMenuOpen: false,
 
     streamW: 1280,
     streamH: 800,
@@ -90,10 +98,13 @@
     lastPenX: 0.5,
     lastPenY: 0.5,
     touches: new Map(),
+    bgTouches: new Map(),
+    touchContacts: new Map(),
+    nextTouchId: 1,
     gesture: null,
     remoteTool: 'point',
     remote: null,
-    kbd: { open: false, ctrl: false, alt: false, shift: false, meta: false, composing: false },
+    kbd: { open: false, ctrl: false, alt: false, shift: false, meta: false, composing: false, draft: '' },
 
     ring: { x: 0, y: 0, hasPos: false, visible: false, down: false },
     lastHoverAt: 0,
@@ -274,6 +285,164 @@
     els.retryBtn.disabled = !!opts.busy;
     els.retryBtn.textContent = opts.busy ? 'Checking…' : 'Retry now';
     updateStatus();
+  }
+
+  // ---------- screen / display selection ----------
+
+  function normalizeMonitors(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (let i = 0; i < raw.length; i++) {
+      const m = raw[i];
+      if (!m || typeof m !== 'object') continue;
+      const index = Number.isInteger(m.index) ? m.index : i;
+      const width = Number(m.width) || 0;
+      const height = Number(m.height) || 0;
+      out.push({
+        index,
+        label: typeof m.label === 'string' && m.label ? m.label : 'Display ' + (index + 1),
+        width,
+        height,
+        primary: !!m.primary,
+      });
+    }
+    out.sort((a, b) => a.index - b.index);
+    return out;
+  }
+
+  function applyDisplayState(msg, announce) {
+    if (!msg || typeof msg !== 'object') return;
+    const previous = state.display;
+    const monitors = msg.monitors ? normalizeMonitors(msg.monitors) : previous.monitors;
+    let monitor = Number.isInteger(msg.monitor) ? msg.monitor : previous.monitor;
+    if (monitors.length) {
+      const valid = monitors.some((m) => m.index === monitor);
+      if (!valid) monitor = monitors[0].index;
+    } else {
+      monitor = 0;
+    }
+    const mode = msg.mode === 'side_by_side' ? 'side_by_side' : 'single';
+    state.display = {
+      mode,
+      monitor,
+      monitors,
+      width: Number(msg.width) || previous.width,
+      height: Number(msg.height) || previous.height,
+    };
+    const changed = mode !== previous.mode || monitor !== previous.monitor ||
+      monitors.length !== previous.monitors.length;
+    syncScreenUi();
+    if (state.screenMenuOpen) renderScreenOptions();
+    if (announce && changed) {
+      const label = screenLabel();
+      toast(mode === 'side_by_side' ? 'Side by side: all displays' : 'Showing ' + label, 1600);
+    }
+  }
+
+  function screenLabel() {
+    const d = state.display;
+    const monitors = d.monitors || [];
+    if (d.mode === 'side_by_side' && monitors.length > 1) return 'All screens';
+    const m = monitors.find((item) => item.index === d.monitor);
+    return m ? m.label : 'Display ' + (d.monitor + 1);
+  }
+
+  function syncScreenUi() {
+    if (!els.screenChip) return;
+    const monitors = state.display.monitors || [];
+    const show = !!state.connected && monitors.length > 0;
+    els.screenChip.hidden = !show;
+    if (show) {
+      els.screenChipLabel.textContent = screenLabel();
+      els.screenChip.setAttribute('aria-expanded', state.screenMenuOpen ? 'true' : 'false');
+    }
+    if (!show && state.screenMenuOpen) closeScreenMenu();
+  }
+
+  function closeScreenMenu() {
+    if (!state.screenMenuOpen) return;
+    state.screenMenuOpen = false;
+    if (els.screenMenu) els.screenMenu.hidden = true;
+    if (els.screenBackdrop) els.screenBackdrop.hidden = true;
+    if (els.screenChip) els.screenChip.setAttribute('aria-expanded', 'false');
+  }
+
+  function openScreenMenu() {
+    if (!state.connected || !(state.display.monitors || []).length) return;
+    state.screenMenuOpen = true;
+    renderScreenOptions();
+    if (els.screenMenu) els.screenMenu.hidden = false;
+    if (els.screenBackdrop) els.screenBackdrop.hidden = false;
+    if (els.screenChip) els.screenChip.setAttribute('aria-expanded', 'true');
+  }
+
+  function chooseDisplay(mode, monitor) {
+    if (!state.connected || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      toast('Connect to your PC first.');
+      return;
+    }
+    const payload = mode === 'side_by_side'
+      ? { type: 'display', mode: 'side_by_side' }
+      : { type: 'display', mode: 'single', monitor: monitor };
+    if (!sendSocketJson(payload)) {
+      toast('Could not switch screen.');
+      return;
+    }
+    // Optimistically reflect the choice; the PC broadcast confirms it.
+    if (mode === 'side_by_side') {
+      state.display.mode = 'side_by_side';
+    } else {
+      state.display.mode = 'single';
+      state.display.monitor = monitor;
+    }
+    closeScreenMenu();
+    syncScreenUi();
+  }
+
+  function renderScreenOptions() {
+    if (!els.screenOptions) return;
+    els.screenOptions.textContent = '';
+    const monitors = state.display.monitors || [];
+    const sideActive = state.display.mode === 'side_by_side' && monitors.length > 1;
+    const monitorIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2.4"/><path d="M8.5 20h7M12 17v3"/></svg>';
+    const sideIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="9" height="14" rx="1.8"/><rect x="13" y="5" width="9" height="14" rx="1.8"/></svg>';
+    const addOption = (mode, monitor, title, desc, active, icon) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'screen-option' + (active ? ' active' : '');
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      btn.dataset.screenMode = mode;
+      if (monitor != null) btn.dataset.screenMonitor = String(monitor);
+      const iconEl = document.createElement('span');
+      iconEl.className = 'screen-option-icon';
+      iconEl.innerHTML = icon;
+      const textEl = document.createElement('span');
+      textEl.className = 'screen-option-text';
+      const titleEl = document.createElement('span');
+      titleEl.className = 'screen-option-title';
+      titleEl.textContent = title;
+      const descEl = document.createElement('span');
+      descEl.className = 'screen-option-desc';
+      descEl.textContent = desc;
+      textEl.appendChild(titleEl);
+      textEl.appendChild(descEl);
+      const checkEl = document.createElement('span');
+      checkEl.className = 'screen-option-check';
+      checkEl.textContent = active ? 'Active' : '';
+      btn.appendChild(iconEl);
+      btn.appendChild(textEl);
+      btn.appendChild(checkEl);
+      btn.addEventListener('click', () => chooseDisplay(mode, monitor));
+      els.screenOptions.appendChild(btn);
+    };
+    for (const m of monitors) {
+      const active = !sideActive && state.display.mode === 'single' && state.display.monitor === m.index;
+      const desc = (m.width && m.height ? m.width + '×' + m.height : 'Display') + (m.primary ? ' · primary' : '');
+      addOption('single', m.index, m.label, desc, active, monitorIcon);
+    }
+    if (monitors.length > 1) {
+      addOption('side_by_side', null, 'Side by side', 'All displays in one view', sideActive, sideIcon);
+    }
   }
 
   // ---------- ring & canvas ----------
@@ -792,6 +961,7 @@
       sendPointerMessage('cancel', state.lastPenX, state.lastPenY, state.pen.button, 0, state.pen.pointerType);
     }
     if (state.remote) cancelRemoteGesture(true);
+    cancelAllNativeTouches(true);
     const ws = state.ws;
     state.ws = null;
     state.crypto = null;
@@ -799,7 +969,11 @@
     state.attemptId += 1;
     state.connected = false;
     state.connecting = false;
+    state.nativeTouch = false;
     state.session += 1;
+    closeScreenMenu();
+    syncScreenUi();
+    applyNativeTouchUi();
     resetDecodeQueue();
     clearTimeout(state.retryTimer);
     state.retryTimer = 0;
@@ -938,9 +1112,13 @@
     state.connected = false;
     state.connecting = false;
     state.session += 1;
+    state.nativeTouch = false;
     resetDecodeQueue();
     state.hasFull = false;
     closeSettings();
+    closeScreenMenu();
+    syncScreenUi();
+    applyNativeTouchUi();
     stopPing();
     resetInputState();
     updateEmptyHint();
@@ -1066,6 +1244,7 @@
     els.reconnect.hidden = true;
     setConnectBusy(false);
     closeSettings();
+    syncScreenUi();
     updateEmptyHint();
     updateStatus();
     startPing();
@@ -1111,7 +1290,13 @@
       applyTrustUi();
       toast(msg.message ? 'Trusted device: ' + msg.message : 'Could not update trusted device.');
     } else if (msg.type === 'hello') {
-      // Full frames carry their own geometry; hello is informational.
+      // Full frames carry their own geometry; hello carries display options and
+      // the backend's native-touch capability.
+      state.nativeTouch = msg.native_touch === true;
+      applyDisplayState(msg, false);
+      applyNativeTouchUi();
+    } else if (msg.type === 'display') {
+      applyDisplayState(msg, true);
     }
   }
 
@@ -1155,6 +1340,132 @@
   }
 
   // ---------- remote control mode ----------
+
+  function touchPressure(ev, fallback) {
+    let p = (ev && typeof ev.pressure === 'number' && isFinite(ev.pressure)) ? ev.pressure : fallback;
+    if (!(p > 0)) p = fallback;
+    return clamp(p, 0, 1);
+  }
+
+  function applyNativeTouchUi() {
+    if (els.app) els.app.classList.toggle('native-touch', !!state.nativeTouch);
+    if (state.nativeTouch && state.remoteTool === 'scroll') state.remoteTool = 'point';
+    applyModeUi();
+  }
+
+  function activeTouchPoints() {
+    const points = [];
+    for (const contact of state.touchContacts.values()) {
+      points.push({ id: contact.id, x: contact.x, y: contact.y, pressure: contact.pressure });
+    }
+    return points;
+  }
+
+  function sendTouchMessage(action, points) {
+    if (!state.connected || !state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
+    if (!state.inputEnabled) return false;
+    return sendSocketJson({ type: 'touch', action: action, points: points || [] });
+  }
+
+  function hideTouchRingIfIdle() {
+    if (state.touchContacts.size === 0 && state.settings.showRing) {
+      setRing(state.ring.x, state.ring.y, false, false);
+    }
+  }
+
+  function cancelNativeTouch(pointerId, sendCancel) {
+    const contact = state.touchContacts.get(pointerId);
+    if (!contact) return;
+    state.touchContacts.delete(pointerId);
+    try { els.canvas.releasePointerCapture(pointerId); } catch (_) {}
+    if (sendCancel) {
+      sendTouchMessage('cancel', [{ id: contact.id, x: contact.x, y: contact.y, pressure: contact.pressure }]);
+    }
+    hideTouchRingIfIdle();
+  }
+
+  function cancelAllNativeTouches(sendCancel) {
+    if (!state.touchContacts.size) return;
+    const pointerIds = Array.from(state.touchContacts.keys());
+    state.touchContacts.clear();
+    for (const id of pointerIds) {
+      try { els.canvas.releasePointerCapture(id); } catch (_) {}
+    }
+    if (sendCancel) sendTouchMessage('cancel', []);
+    hideTouchRingIfIdle();
+  }
+
+  function handleNativeTouchDown(ev) {
+    ev.preventDefault();
+    if (state.pen && !state.pen.isTouch) return;
+    if (state.pen && state.pen.isTouch) {
+      finishPen('cancel', null);
+      setRing(state.ring.x, state.ring.y, false, false);
+    }
+    if (!state.connected || !state.hasFull) return;
+    if (!state.inputEnabled) { showRemotePauseToast(); return; }
+    if (state.touchContacts.size >= MAX_NATIVE_TOUCH_CONTACTS) return;
+    if (state.touchContacts.has(ev.pointerId)) return;
+    const pt = pointFromEvent(ev, true);
+    if (!pt) return;
+    let id = state.nextTouchId;
+    const used = new Set(Array.from(state.touchContacts.values(), (c) => c.id));
+    for (let tries = 0; tries < MAX_NATIVE_TOUCH_CONTACTS && used.has(id); tries++) {
+      id = id >= 0xffffffff ? 1 : id + 1;
+    }
+    if (used.has(id)) return;
+    state.nextTouchId = id >= 0xffffffff ? 1 : id + 1;
+    const pressure = touchPressure(ev, 0.5);
+    state.touchContacts.set(ev.pointerId, { id: id, x: pt.x, y: pt.y, pressure: pressure });
+    try { els.canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+    if (!sendTouchMessage('down', [{ id: id, x: pt.x, y: pt.y, pressure: pressure }])) {
+      state.touchContacts.delete(ev.pointerId);
+      try { els.canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
+      if (!state.inputEnabled) showRemotePauseToast();
+      return;
+    }
+    if (state.settings.showRing) setRing(ev.clientX, ev.clientY, true, true);
+  }
+
+  function handleNativeTouchMove(ev) {
+    const contact = state.touchContacts.get(ev.pointerId);
+    if (!contact) return;
+    ev.preventDefault();
+    let samples = [];
+    try {
+      if (typeof ev.getCoalescedEvents === 'function') samples = ev.getCoalescedEvents() || [];
+    } catch (_) { samples = []; }
+    if (!samples.length) samples = [ev];
+    if (samples.length > 12) samples = samples.slice(-12);
+    for (const sample of samples) {
+      const pt = pointFromEvent(sample, true);
+      if (!pt) continue;
+      contact.x = pt.x;
+      contact.y = pt.y;
+      contact.pressure = touchPressure(sample, contact.pressure);
+      if (!sendTouchMessage('move', activeTouchPoints())) return;
+      if (state.settings.showRing &&
+          typeof sample.clientX === 'number' && typeof sample.clientY === 'number') {
+        setRing(sample.clientX, sample.clientY, true, true);
+      }
+    }
+  }
+
+  function handleNativeTouchEnd(ev, cancelled) {
+    const contact = state.touchContacts.get(ev.pointerId);
+    if (!contact) return;
+    ev.preventDefault();
+    if (!cancelled) {
+      const pt = pointFromEvent(ev, true);
+      if (pt) { contact.x = pt.x; contact.y = pt.y; }
+    }
+    state.touchContacts.delete(ev.pointerId);
+    try { els.canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
+    const point = { id: contact.id, x: contact.x, y: contact.y, pressure: cancelled ? 0.5 : 0 };
+    if (cancelled) sendTouchMessage('cancel', [point]);
+    else sendTouchMessage('up', [point]);
+    hideTouchRingIfIdle();
+  }
 
   function showRemotePauseToast() {
     const now = performance.now();
@@ -1211,8 +1522,9 @@
       els.remoteKeys.classList.toggle('active', on);
       els.remoteKeys.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
+    if (els.app) els.app.classList.toggle('native-touch', !!state.nativeTouch);
     if (els.remoteScroll) {
-      const on = remote && state.remoteTool === 'scroll';
+      const on = remote && !state.nativeTouch && state.remoteTool === 'scroll';
       els.remoteScroll.classList.toggle('active', on);
       els.remoteScroll.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
@@ -1225,7 +1537,9 @@
     if (!!state.settings.remoteMode === remote) return;
     if (state.pen) finishPen('cancel', null);
     if (state.remote) cancelRemoteGesture(true);
+    cancelAllNativeTouches(true);
     state.touches.clear();
+    state.bgTouches.clear();
     state.gesture = null;
     clearHoverQueue();
     setRing(state.ring.x, state.ring.y, false, false);
@@ -1236,12 +1550,14 @@
     applyModeUi();
     scheduleLayout();
     if (remote) {
-      toast('Tap to click · hold for right-click · drag to move', 2800);
+      toast(state.nativeTouch
+        ? 'Touch, drag or pinch the screen · hold for right-click'
+        : 'Tap to click · hold for right-click · drag to move', 2800);
     }
   }
 
   function toggleRemoteScroll() {
-    if (!state.settings.remoteMode) return;
+    if (!state.settings.remoteMode || state.nativeTouch) return;
     if (state.remote) cancelRemoteGesture(true);
     state.touches.clear();
     state.gesture = null;
@@ -1252,10 +1568,20 @@
       : 'Touch: tap, hold for right-click, drag to move', 1700);
   }
 
+  function clampDraft(text) {
+    return Array.from(String(text == null ? '' : text)).slice(0, MAX_TEXT_CHARS).join('');
+  }
+
   function resetKbdInputValue() {
     if (!els.kbdInput) return;
-    els.kbdInput.value = KBD_SENTINEL;
-    try { els.kbdInput.setSelectionRange(KBD_SENTINEL.length, KBD_SENTINEL.length); } catch (_) {}
+    const value = KBD_SENTINEL + (state.kbd.draft || '');
+    els.kbdInput.value = value;
+    try { els.kbdInput.setSelectionRange(value.length, value.length); } catch (_) {}
+  }
+
+  function clearKbdDraft() {
+    state.kbd.draft = '';
+    resetKbdInputValue();
   }
 
   function keepKeyboardFocus() {
@@ -1266,13 +1592,16 @@
 
   function setKeyboardOpen(open) {
     open = !!open && !!state.settings.remoteMode;
-    if (open && state.remote) {
-      cancelRemoteGesture(true);
-      state.touches.clear();
-      state.gesture = null;
+    if (open) {
+      if (state.remote) {
+        cancelRemoteGesture(true);
+        state.touches.clear();
+        state.gesture = null;
+      }
+      cancelAllNativeTouches(true);
     }
     if (state.kbd.open === open) {
-      if (open) { resetKbdInputValue(); keepKeyboardFocus(); }
+      if (open) { state.kbd.draft = ''; resetKbdInputValue(); keepKeyboardFocus(); }
       applyModeUi();
       return;
     }
@@ -1282,6 +1611,7 @@
     state.kbd.shift = false;
     state.kbd.meta = false;
     state.kbd.composing = false;
+    state.kbd.draft = '';
     if (!open) {
       try { if (els.kbdInput) els.kbdInput.blur(); } catch (_) {}
     }
@@ -1341,6 +1671,24 @@
     return /^F([1-9]|1[0-2])$/.test(key) ? key : '';
   }
 
+  function sendRemoteBackspaces(count) {
+    if (!state.connected || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    if (!state.inputEnabled) { showRemotePauseToast(); return; }
+    const n = Math.max(1, Math.min(count || 1, MAX_TEXT_CHARS));
+    for (let i = 0; i < n; i++) {
+      if (!state.connected || !state.inputEnabled) break;
+      sendRemoteKey('Backspace', 'Backspace', NO_MODIFIERS);
+    }
+  }
+
+  function removeLastDraftChar() {
+    const chars = Array.from(state.kbd.draft || '');
+    if (!chars.length) return;
+    chars.pop();
+    state.kbd.draft = chars.join('');
+    resetKbdInputValue();
+  }
+
   function handleRemoteKeyDown(ev) {
     if (!state.kbd.open || state.kbd.composing) return;
     if (ev.isComposing || ev.keyCode === 229) return;
@@ -1359,7 +1707,9 @@
     if (named || shortcut || (state.kbd.shift && key.length === 1)) {
       ev.preventDefault();
       const code = ev.code || codeForSpecialKey(key);
-      sendRemoteKey(key, code, merged);
+      const sent = sendRemoteKey(key, code, merged);
+      if (sent && key === 'Enter') clearKbdDraft();
+      else if (sent && key === 'Backspace') removeLastDraftChar();
     }
   }
 
@@ -1367,7 +1717,7 @@
     if (!state.kbd.open || state.kbd.composing) return;
     if (ev.inputType === 'insertLineBreak' || ev.inputType === 'insertParagraph') {
       ev.preventDefault();
-      sendRemoteKey('Enter', 'Enter');
+      if (sendRemoteKey('Enter', 'Enter')) clearKbdDraft();
     }
   }
 
@@ -1376,14 +1726,43 @@
     if (state.kbd.composing) return;
     const value = els.kbdInput.value || '';
     const hadSentinel = value.indexOf(KBD_SENTINEL) !== -1;
-    const raw = value.split(KBD_SENTINEL).join('');
-    resetKbdInputValue();
-    if (raw) {
-      sendRemoteText(raw);
-    } else if (!hadSentinel) {
-      // The sentinel was deleted (soft-keyboard Backspace on an empty field).
-      sendRemoteKey('Backspace', 'Backspace');
+    const next = value.split(KBD_SENTINEL).join('');
+    const prev = state.kbd.draft || '';
+    if (next === prev) {
+      if (!hadSentinel && !prev) {
+        // Soft-keyboard Backspace on an empty field deleted the sentinel.
+        sendRemoteBackspaces(1);
+      }
+      resetKbdInputValue();
+      return;
     }
+    let newDraft = next;
+    const shortcutMods = state.kbd.ctrl || state.kbd.alt || state.kbd.meta;
+    if (!hadSentinel && next === '') {
+      // Select-all/clear or deleting the sentinel and draft at once.
+      sendRemoteBackspaces(prev.length || 1);
+      newDraft = '';
+    } else if (next.startsWith(prev)) {
+      const added = next.slice(prev.length);
+      if (added && shortcutMods && Array.from(added).length === 1) {
+        // Sticky Ctrl/Alt/Cmd applies to a single soft-keyboard character.
+        sendRemoteKey(added, '', state.kbd);
+        newDraft = prev;
+      } else {
+        if (added) sendRemoteText(added);
+        newDraft = next;
+      }
+    } else if (prev.startsWith(next)) {
+      sendRemoteBackspaces(prev.length - next.length);
+      newDraft = next;
+    } else {
+      // Mid-string edit or autocorrect replacement: resync the remote line.
+      sendRemoteBackspaces(prev.length);
+      if (next) sendRemoteText(next);
+      newDraft = next;
+    }
+    state.kbd.draft = clampDraft(newDraft);
+    resetKbdInputValue();
   }
 
   function handleRemoteCompositionStart() {
@@ -1397,8 +1776,11 @@
     state.kbd.composing = false;
     const value = (els.kbdInput && els.kbdInput.value) || '';
     const raw = value.split(KBD_SENTINEL).join('');
+    if (raw) {
+      state.kbd.draft = clampDraft((state.kbd.draft || '') + raw);
+      sendRemoteText(raw);
+    }
     resetKbdInputValue();
-    if (raw) sendRemoteText(raw);
   }
 
   function handleRemoteKeyboardFocus() {
@@ -1561,7 +1943,7 @@
     }
     try { els.canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
     if (!hadTouch) return;
-    if (state.touches.size >= 2) beginGesture(); else state.gesture = null;
+    if (state.touches.size >= 2) beginGesture(state.touches, { source: 'canvas' }); else if (state.gesture && state.gesture.source === 'canvas') state.gesture = null;
   }
 
   // ---------- pointer input ----------
@@ -1649,6 +2031,7 @@
   function cancelActivePenForPause() {
     if (state.pen) finishPen('cancel', null);
     if (state.remote) cancelRemoteGesture(false);
+    cancelAllNativeTouches(true);
     setRing(state.ring.x, state.ring.y, false, false);
   }
   function cancelTouchDrawIfAny() {
@@ -1711,20 +2094,27 @@
     });
   }
 
-  function twoTouchPoints() {
-    if (state.touches.size < 2) return null;
-    const iter = state.touches.values();
+  function twoTouchPoints(map) {
+    const touches = map || state.touches;
+    if (touches.size < 2) return null;
+    const iter = touches.values();
     const a = iter.next().value;
     const b = iter.next().value;
     return (a && b) ? [a, b] : null;
   }
-  function beginGesture() {
-    const pts = twoTouchPoints();
-    if (!pts) { state.gesture = null; return; }
+  function beginGesture(map, opts) {
+    const source = (opts && opts.source) || 'canvas';
+    const touches = map || state.touches;
+    const pts = twoTouchPoints(touches);
+    if (!pts) {
+      if (state.gesture && state.gesture.source === source) state.gesture = null;
+      return;
+    }
     const [a, b] = pts;
     const startX = (a.x + b.x) / 2;
     const startY = (a.y + b.y) / 2;
     state.gesture = {
+      source: source,
       startDist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
       startZoom: state.zoom,
       startPanX: state.panX,
@@ -1735,15 +2125,18 @@
       lastY: startY,
       accumX: 0,
       accumY: 0,
-      // In remote mode at fit zoom there is nothing to pan, so a two-finger
-      // drag scrolls the PC; pinching past 1x switches to zoom/pan.
-      scrollMode: !!state.settings.remoteMode && state.zoom <= MIN_ZOOM + 0.001,
+      // Fallback (non-touch-injection) remote mode at fit zoom: two-finger drag
+      // scrolls the PC by wheel; pinching past 1x switches to view zoom/pan.
+      // The black-area background gesture always zooms/pans the local view.
+      scrollMode: source === 'canvas' && !!state.settings.remoteMode &&
+        !state.nativeTouch && state.zoom <= MIN_ZOOM + 0.001,
     };
   }
   function updateGesture() {
     const g = state.gesture;
     if (!g) return;
-    const pts = twoTouchPoints();
+    const map = g.source === 'bg' ? state.bgTouches : state.touches;
+    const pts = twoTouchPoints(map);
     if (!pts) return;
     const [a, b] = pts;
     const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
@@ -1799,15 +2192,55 @@
       }
       state.gesture = null;
     } else if (state.touches.size >= 2) {
-      beginGesture();
+      beginGesture(state.touches, { source: 'canvas' });
     }
+  }
+
+  function onStagePointerDown(ev) {
+    if (ev.pointerType !== 'touch') return;
+    // Only the black background outside the screen panel zooms/pans the local
+    // view; touches on the panel itself go to the canvas/PC.
+    if (ev.target !== els.stage) return;
+    ev.preventDefault();
+    state.bgTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    try { els.stage.setPointerCapture(ev.pointerId); } catch (_) {}
+    if (state.bgTouches.size >= 2) beginGesture(state.bgTouches, { source: 'bg' });
+  }
+
+  function onStagePointerMove(ev) {
+    if (!state.bgTouches.has(ev.pointerId)) return;
+    ev.preventDefault();
+    state.bgTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (state.gesture && state.gesture.source === 'bg' && state.bgTouches.size >= 2) {
+      updateGesture();
+    }
+  }
+
+  function onStagePointerEnd(ev, cancelled) {
+    if (!state.bgTouches.has(ev.pointerId)) return;
+    ev.preventDefault();
+    state.bgTouches.delete(ev.pointerId);
+    try { els.stage.releasePointerCapture(ev.pointerId); } catch (_) {}
+    if (state.bgTouches.size >= 2) beginGesture(state.bgTouches, { source: 'bg' });
+    else if (state.gesture && state.gesture.source === 'bg') state.gesture = null;
+  }
+
+  function onStageLostCapture(ev) {
+    if (!state.bgTouches.has(ev.pointerId)) return;
+    state.bgTouches.delete(ev.pointerId);
+    if (state.bgTouches.size >= 2) beginGesture(state.bgTouches, { source: 'bg' });
+    else if (state.gesture && state.gesture.source === 'bg') state.gesture = null;
   }
 
   function onPointerDown(ev) {
     const ptype = ev.pointerType || 'mouse';
     if (ptype === 'touch') {
-      if (state.settings.remoteMode) handleRemoteTouchDown(ev);
-      else handleTouchDown(ev);
+      if (state.settings.remoteMode) {
+        if (state.nativeTouch) handleNativeTouchDown(ev);
+        else handleRemoteTouchDown(ev);
+      } else {
+        handleTouchDown(ev);
+      }
       return;
     }
     if (ptype === 'mouse' && ev.button !== 0) { ev.preventDefault(); return; }
@@ -1823,6 +2256,10 @@
   function onPointerMove(ev) {
     const ptype = ev.pointerType || 'mouse';
     if (ptype === 'touch') {
+      if (state.settings.remoteMode && state.nativeTouch) {
+        handleNativeTouchMove(ev);
+        return;
+      }
       if (!state.touches.has(ev.pointerId)) return;
       ev.preventDefault();
       if (state.settings.remoteMode) { handleRemoteTouchMove(ev); return; }
@@ -1854,6 +2291,10 @@
   function onPointerEnd(ev, cancelled) {
     const ptype = ev.pointerType || '';
     if (ptype === 'touch') {
+      if (state.settings.remoteMode && state.nativeTouch) {
+        handleNativeTouchEnd(ev, cancelled);
+        return;
+      }
       ev.preventDefault();
       if (state.settings.remoteMode) { handleRemoteTouchEnd(ev, cancelled); return; }
       state.touches.delete(ev.pointerId);
@@ -1861,7 +2302,7 @@
         finishPen(cancelled ? 'cancel' : 'up', ev);
         setRing(state.ring.x, state.ring.y, false, false);
       }
-      if (state.touches.size >= 2) beginGesture(); else state.gesture = null;
+      if (state.touches.size >= 2) beginGesture(state.touches, { source: 'canvas' }); else if (state.gesture && state.gesture.source === 'canvas') state.gesture = null;
       return;
     }
     if (!state.pen || state.pen.id !== ev.pointerId) return;
@@ -1878,6 +2319,10 @@
   }
 
   function onLostCapture(ev) {
+    if (state.touchContacts.has(ev.pointerId)) {
+      cancelNativeTouch(ev.pointerId, true);
+      return;
+    }
     if (state.remote && state.remote.id === ev.pointerId) {
       const remote = state.remote;
       if (remote.timer) clearTimeout(remote.timer);
@@ -1905,7 +2350,9 @@
     }
     state.pen = null;
     if (state.remote) cancelRemoteGesture(false);
+    cancelAllNativeTouches(false);
     state.touches.clear();
+    state.bgTouches.clear();
     state.gesture = null;
     clearHoverQueue();
     state.inputEnabled = true;
@@ -1914,7 +2361,9 @@
     state.kbd.shift = false;
     state.kbd.meta = false;
     state.kbd.composing = false;
+    state.kbd.draft = '';
     if (state.kbd.open) setKeyboardOpen(false);
+    resetKbdInputValue();
     updateKeyboardModifierUi();
     state.ring.visible = false;
     state.ring.down = false;
@@ -1933,9 +2382,12 @@
     }
   }
   function openSettings() {
+    closeScreenMenu();
     if (state.kbd.open) setKeyboardOpen(false);
     if (state.remote) cancelRemoteGesture(true);
+    cancelAllNativeTouches(true);
     state.touches.clear();
+    state.bgTouches.clear();
     state.gesture = null;
     state.sheetOpen = true;
     els.settingsBackdrop.hidden = false;
@@ -2080,6 +2532,11 @@
     els.doneSettings.addEventListener('click', closeSettings);
     els.settingsBackdrop.addEventListener('click', closeSettings);
     els.fullscreenBtn.addEventListener('click', toggleFullscreen);
+    if (els.screenChip) els.screenChip.addEventListener('click', () => {
+      if (state.screenMenuOpen) closeScreenMenu();
+      else openScreenMenu();
+    });
+    if (els.screenBackdrop) els.screenBackdrop.addEventListener('click', closeScreenMenu);
     if (els.modeToggle) els.modeToggle.addEventListener('click', () => setMode(!state.settings.remoteMode));
     if (els.remoteScroll) els.remoteScroll.addEventListener('click', toggleRemoteScroll);
     if (els.remoteKeys) els.remoteKeys.addEventListener('click', () => setKeyboardOpen(!state.kbd.open));
@@ -2099,7 +2556,9 @@
       btn.addEventListener('click', () => {
         const key = btn.dataset.kbdKey || '';
         if (!key) return;
-        sendRemoteKey(key, btn.dataset.kbdCode || codeForSpecialKey(key), null);
+        const sent = sendRemoteKey(key, btn.dataset.kbdCode || codeForSpecialKey(key), null);
+        if (sent && key === 'Enter') clearKbdDraft();
+        else if (sent && key === 'Backspace') removeLastDraftChar();
         keepKeyboardFocus();
       });
     }
@@ -2137,6 +2596,13 @@
     els.canvas.addEventListener('dragstart', (ev) => ev.preventDefault());
     els.canvas.addEventListener('dblclick', (ev) => ev.preventDefault());
 
+    // Two-finger pinch/pan on the black area around the panel scales the view.
+    els.stage.addEventListener('pointerdown', onStagePointerDown, { passive: false });
+    els.stage.addEventListener('pointermove', onStagePointerMove, { passive: false });
+    els.stage.addEventListener('pointerup', (ev) => onStagePointerEnd(ev, false), { passive: false });
+    els.stage.addEventListener('pointercancel', (ev) => onStagePointerEnd(ev, true), { passive: false });
+    els.stage.addEventListener('lostpointercapture', onStageLostCapture);
+
     // Stop Safari's own pinch zoom/page zoom gestures around the tablet surface.
     document.addEventListener('gesturestart', (ev) => ev.preventDefault(), { passive: false });
     document.addEventListener('gesturechange', (ev) => ev.preventDefault(), { passive: false });
@@ -2152,7 +2618,9 @@
     document.addEventListener('webkitfullscreenchange', scheduleLayout);
 
     document.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape' && state.sheetOpen) closeSettings();
+      if (ev.key !== 'Escape') return;
+      if (state.sheetOpen) closeSettings();
+      if (state.screenMenuOpen) closeScreenMenu();
     });
 
     window.addEventListener('online', () => {

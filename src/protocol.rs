@@ -5,6 +5,8 @@
 
 use serde::Deserialize;
 
+use crate::monitors::{DisplayMode, MonitorInfo};
+
 /// Binary packet type for a complete screen frame (JPEG).
 pub const PACKET_FULL: u8 = 1;
 /// Binary packet type for one dirty tile (JPEG).
@@ -263,6 +265,22 @@ pub enum ClientMessage {
         #[serde(default)]
         dy: Option<i32>,
     },
+    /// Native touch contacts from Remote mode on a touch-capable backend.
+    /// `action` is down/move/up/cancel; coordinates are normalized over the
+    /// stream canvas and points carry browser contact ids plus pressure.
+    Touch {
+        action: String,
+        #[serde(default)]
+        points: Vec<TouchPointMessage>,
+    },
+    /// Change the streamed display layout from the tablet: pick one monitor or
+    /// switch to side-by-side mode. Omitted fields leave that aspect unchanged.
+    Display {
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        monitor: Option<usize>,
+    },
     /// Application-level ping; echoed back with a pong.
     Ping { t: f64 },
     /// Ask the PC to remember this browser as a trusted device. The reply is
@@ -278,8 +296,41 @@ pub enum ClientMessage {
     },
 }
 
+/// One contact in a `touch` client message.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct TouchPointMessage {
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default)]
+    pub pressure: Option<f32>,
+}
+
+fn monitors_info_json(monitors: &[MonitorInfo]) -> Vec<serde_json::Value> {
+    monitors
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "index": m.index,
+                "label": format!("Display {}", m.index + 1),
+                "width": m.width,
+                "height": m.height,
+                "primary": m.primary,
+            })
+        })
+        .collect()
+}
+
 /// Server control replies (JSON text frames).
-pub fn hello_json(version: &str, width: u32, height: u32, monitor: usize) -> String {
+pub fn hello_json(
+    version: &str,
+    width: u32,
+    height: u32,
+    monitor: usize,
+    mode: DisplayMode,
+    monitors: &[MonitorInfo],
+    native_touch: bool,
+) -> String {
     serde_json::json!({
         "type": "hello",
         "version": version,
@@ -287,6 +338,29 @@ pub fn hello_json(version: &str, width: u32, height: u32, monitor: usize) -> Str
         "width": width,
         "height": height,
         "monitor": monitor,
+        "mode": mode.as_str(),
+        "monitors": monitors_info_json(monitors),
+        "native_touch": native_touch,
+    })
+    .to_string()
+}
+
+/// Broadcast the current display mode, selected monitor, stream geometry and
+/// available monitors to every connected browser.
+pub fn display_state_json(
+    width: u32,
+    height: u32,
+    monitor: usize,
+    mode: DisplayMode,
+    monitors: &[MonitorInfo],
+) -> String {
+    serde_json::json!({
+        "type": "display",
+        "mode": mode.as_str(),
+        "monitor": monitor,
+        "width": width,
+        "height": height,
+        "monitors": monitors_info_json(monitors),
     })
     .to_string()
 }
@@ -503,6 +577,40 @@ mod tests {
             ClientMessage::Scroll {
                 dx: None,
                 dy: Some(-2)
+            }
+        );
+        let touch: ClientMessage = serde_json::from_str(
+            r#"{"type":"touch","action":"down","points":[{"id":3,"x":0.25,"y":0.75,"pressure":0.5}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            touch,
+            ClientMessage::Touch {
+                action: "down".into(),
+                points: vec![TouchPointMessage {
+                    id: 3,
+                    x: 0.25,
+                    y: 0.75,
+                    pressure: Some(0.5),
+                }],
+            }
+        );
+        let display: ClientMessage =
+            serde_json::from_str(r#"{"type":"display","mode":"side_by_side"}"#).unwrap();
+        assert_eq!(
+            display,
+            ClientMessage::Display {
+                mode: Some("side_by_side".into()),
+                monitor: None,
+            }
+        );
+        let pick: ClientMessage =
+            serde_json::from_str(r#"{"type":"display","monitor":1}"#).unwrap();
+        assert_eq!(
+            pick,
+            ClientMessage::Display {
+                mode: None,
+                monitor: Some(1),
             }
         );
         let p: ClientMessage = serde_json::from_str(r#"{"type":"ping","t":1.5}"#).unwrap();

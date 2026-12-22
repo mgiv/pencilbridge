@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::capture::FrameHub;
 use crate::input::{InputHub, PenSnapshot};
-use crate::monitors::MonitorInfo;
+use crate::monitors::{DisplayLayout, DisplayMode, MonitorInfo};
 use crate::stream::{EncodedPacket, MIN_PREVIEW_WIDTH, PREVIEW_WIDTH, PreviewFrame};
 use crate::trust::TrustedStore;
 
@@ -262,6 +262,8 @@ pub struct StatsSnapshot {
     pub live: bool,
     pub monitor_idx: usize,
     pub monitor_count: usize,
+    /// True when all displays are streamed side by side instead of one display.
+    pub side_by_side: bool,
     pub quality: Quality,
     pub stream_width: u32,
     pub stream_height: u32,
@@ -300,6 +302,11 @@ pub struct AppShared {
 
     pub quality: AtomicU8,
     pub monitor_idx: AtomicUsize,
+    /// Stream all displays in one horizontal canvas (side-by-side mode).
+    pub side_by_side: AtomicBool,
+    /// Version counter bumped when the selected display mode/monitor changes;
+    /// WebSocket connections forward a fresh display state to every client.
+    display_epoch: watch::Sender<u64>,
 
     pub frames: FrameHub,
     pub stream_tx: broadcast::Sender<Arc<EncodedPacket>>,
@@ -437,6 +444,7 @@ impl AppShared {
     ) -> Self {
         let (stream_tx, _) = broadcast::channel(STREAM_CHANNEL_CAPACITY);
         let (server_shutdown, _) = watch::channel(false);
+        let (display_epoch, _) = watch::channel(0u64);
         let scheme = if https { "https" } else { "http" };
         let base_url = format!("{scheme}://{lan_ip}:{port}");
         // Secrets travel in the URL fragment so browsers never send them in
@@ -468,6 +476,8 @@ impl AppShared {
             started: Instant::now(),
             quality: AtomicU8::new(quality as u8),
             monitor_idx: AtomicUsize::new(monitor_idx),
+            side_by_side: AtomicBool::new(false),
+            display_epoch,
             frames: FrameHub::new(),
             stream_tx,
             preview: Mutex::new(None),
@@ -667,21 +677,120 @@ impl AppShared {
         self.monitors.get(self.current_monitor_idx()).cloned()
     }
 
+    pub fn display_mode(&self) -> DisplayMode {
+        if self.side_by_side.load(Ordering::Relaxed) {
+            DisplayMode::SideBySide
+        } else {
+            DisplayMode::Single
+        }
+    }
+
+    pub fn is_side_by_side(&self) -> bool {
+        self.side_by_side.load(Ordering::Relaxed)
+    }
+
+    /// Identity of the active capture view, used by the capture thread and
+    /// encoder pipeline to notice monitor/mode switches even when two displays
+    /// happen to have identical dimensions.
+    pub fn display_signature(&self) -> (DisplayMode, usize) {
+        (self.display_mode(), self.current_monitor_idx())
+    }
+
+    /// Geometry of the streamed canvas and its display panels for the current
+    /// display mode. None when no display is available.
+    pub fn current_layout(&self) -> Option<DisplayLayout> {
+        if self.monitors.is_empty() {
+            return None;
+        }
+        match self.display_mode() {
+            DisplayMode::Single => self
+                .monitors
+                .get(self.current_monitor_idx())
+                .map(DisplayLayout::single),
+            DisplayMode::SideBySide => Some(DisplayLayout::side_by_side(&self.monitors)),
+        }
+    }
+
+    /// Subscribe to display mode/monitor changes (version counter).
+    pub fn subscribe_display(&self) -> watch::Receiver<u64> {
+        self.display_epoch.subscribe()
+    }
+
+    fn after_display_change(&self, status: String) {
+        self.input.release_all();
+        self.input.reset_cursor();
+        self.request_keyframe();
+        *self
+            .capture_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = status;
+        self.display_epoch.send_modify(|v| *v = v.wrapping_add(1));
+        self.wake_ui();
+    }
+
+    /// Select one display (returning from side-by-side mode if active).
     pub fn set_monitor(&self, idx: usize) {
-        if idx >= self.monitors.len() || idx == self.current_monitor_idx() {
+        if idx >= self.monitors.len() {
+            return;
+        }
+        let was_side = self.side_by_side.swap(false, Ordering::Relaxed);
+        let changed = idx != self.current_monitor_idx();
+        if !was_side && !changed {
             return;
         }
         self.monitor_idx.store(idx, Ordering::Relaxed);
-        self.input.release_all();
-        self.request_keyframe();
-        if let Some(m) = self.monitors.get(idx) {
-            *self
-                .capture_status
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) =
-                format!("Switching to Display {}…", m.index + 1);
+        let label = self
+            .monitors
+            .get(idx)
+            .map(|m| format!("Switching to Display {}…", m.index + 1))
+            .unwrap_or_else(|| "Switching display…".into());
+        self.after_display_change(label);
+    }
+
+    /// Toggle streaming all displays side by side. With one monitor this is
+    /// equivalent to the single-display stream.
+    pub fn set_side_by_side(&self, enabled: bool) {
+        if self.monitors.is_empty() {
+            return;
         }
-        self.wake_ui();
+        if self.side_by_side.swap(enabled, Ordering::Relaxed) == enabled {
+            return;
+        }
+        let status = if enabled {
+            format!(
+                "Switching to side by side ({} displays)…",
+                self.monitors.len()
+            )
+        } else {
+            format!("Switching to Display {}…", self.current_monitor_idx() + 1)
+        };
+        self.after_display_change(status);
+    }
+
+    /// Apply a display selection from the browser (or tests). Invalid values
+    /// are ignored rather than dropping the stream.
+    pub fn apply_display_selection(&self, mode: Option<DisplayMode>, monitor: Option<usize>) {
+        if let Some(idx) = monitor {
+            if idx >= self.monitors.len() {
+                return;
+            }
+            if mode == Some(DisplayMode::SideBySide) {
+                self.set_side_by_side(true);
+            } else {
+                // A monitor selection always implies single mode and also
+                // updates the remembered monitor index.
+                self.set_monitor(idx);
+                if mode == Some(DisplayMode::Single) {
+                    let _ = self.side_by_side.swap(false, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
+        match mode {
+            Some(DisplayMode::Single) => self.set_side_by_side(false),
+            Some(DisplayMode::SideBySide) => self.set_side_by_side(true),
+            None => {}
+        }
     }
 
     pub fn set_quality(&self, quality: Quality) {
@@ -949,10 +1058,10 @@ impl AppShared {
     }
 
     pub fn stream_dimensions(&self) -> (u32, u32) {
-        match self.current_monitor() {
-            Some(m) => {
+        match self.current_layout() {
+            Some(layout) => {
                 let q = self.current_quality();
-                fit_dimensions(m.width, m.height, q.max_width(), q.max_height())
+                fit_dimensions(layout.width, layout.height, q.max_width(), q.max_height())
             }
             None => (1280, 720),
         }
@@ -1020,6 +1129,7 @@ impl AppShared {
             live: self.live,
             monitor_idx: self.current_monitor_idx(),
             monitor_count: self.monitors.len(),
+            side_by_side: self.is_side_by_side(),
             quality: self.current_quality(),
             stream_width: sw,
             stream_height: sh,
@@ -1550,6 +1660,68 @@ mod tests {
         };
         assert!(blocked > 0 && blocked <= 2_000);
         shared.shutdown();
+    }
+
+    #[test]
+    fn display_selection_switches_mode_monitor_and_stream_geometry() {
+        let monitors = vec![
+            MonitorInfo {
+                index: 0,
+                device: "LEFT".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+            MonitorInfo {
+                index: 1,
+                device: "RIGHT".into(),
+                x: 1920,
+                y: 176,
+                width: 1440,
+                height: 900,
+                primary: false,
+            },
+        ];
+        let shared = AppShared::new_demo(monitors);
+        let mut display_rx = shared.subscribe_display();
+        assert!(!display_rx.has_changed().unwrap());
+        assert_eq!(shared.stream_dimensions(), (1440, 810));
+        assert!(!shared.is_side_by_side());
+
+        shared.set_monitor(1);
+        assert_eq!(shared.current_monitor_idx(), 1);
+        assert_eq!(shared.stream_dimensions(), (1296, 810));
+        assert!(display_rx.has_changed().unwrap());
+        display_rx.borrow_and_update();
+
+        shared.set_side_by_side(true);
+        assert!(shared.is_side_by_side());
+        let layout = shared.current_layout().unwrap();
+        assert_eq!((layout.width, layout.height), (3360, 1080));
+        assert_eq!(shared.stream_dimensions(), (1440, 462));
+        assert!(shared.snapshot().side_by_side);
+        assert!(display_rx.has_changed().unwrap());
+        display_rx.borrow_and_update();
+
+        // Selecting a monitor from side-by-side returns to single mode.
+        shared.set_monitor(0);
+        assert_eq!(shared.display_mode(), DisplayMode::Single);
+        assert_eq!(shared.current_monitor_idx(), 0);
+        assert_eq!(shared.display_signature(), (DisplayMode::Single, 0));
+        assert_eq!(shared.stream_dimensions(), (1440, 810));
+
+        // Browser-driven selection paths.
+        shared.apply_display_selection(Some(DisplayMode::SideBySide), None);
+        assert!(shared.is_side_by_side());
+        shared.apply_display_selection(Some(DisplayMode::Single), Some(1));
+        assert!(!shared.is_side_by_side());
+        assert_eq!(shared.current_monitor_idx(), 1);
+        let seen = *display_rx.borrow();
+        shared.apply_display_selection(Some(DisplayMode::Single), Some(99));
+        assert_eq!(shared.current_monitor_idx(), 1);
+        assert_eq!(*display_rx.borrow(), seen);
     }
 
     #[test]

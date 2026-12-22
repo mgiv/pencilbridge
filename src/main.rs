@@ -210,6 +210,7 @@ fn poll(s: &mut UiState, _t: f64, tx: &mut Tx) -> bool {
     if a.live != b.live
         || a.monitor_idx != b.monitor_idx
         || a.monitor_count != b.monitor_count
+        || a.side_by_side != b.side_by_side
         || a.quality != b.quality
         || a.stream_width != b.stream_width
         || a.stream_height != b.stream_height
@@ -796,6 +797,31 @@ fn quality_block(s: &UiState, p: &Palette) -> El {
 fn display_block(s: &UiState, p: &Palette) -> El {
     let monitors = &s.shared.monitors;
     let selected_idx = s.snap.monitor_idx;
+    let side_by_side = s.snap.side_by_side;
+    let side_chip = row()
+        .key("display-side")
+        .role("radio")
+        .label("Side by side (all displays)")
+        .checked(side_by_side)
+        .focusable(true)
+        .h(24.0)
+        .px(9.0)
+        .center()
+        .radius(8.0)
+        .fill(if side_by_side { p.blue_soft } else { p.well })
+        .border(1.0, if side_by_side { p.blue_line } else { p.line })
+        .hover(p.hover)
+        .motion(motion::SNAPPY)
+        .press_scale(0.96)
+        .on_press(move |s: &mut UiState| {
+            s.shared.set_side_by_side(!s.snap.side_by_side);
+            s.snap = s.shared.snapshot();
+        })
+        .child(
+            text("Side by side")
+                .font(style(11.0, 600.0))
+                .color(if side_by_side { p.blue } else { p.muted }),
+        );
     let mut block = col().w_full().gap(6.0).child(
         row()
             .w_full()
@@ -804,13 +830,19 @@ fn display_block(s: &UiState, p: &Palette) -> El {
             .gap(8.0)
             .child(text("Display").font(style(13.5, 600.0)).color(p.text))
             .child(
-                text(format!(
-                    "{} monitor{}",
-                    monitors.len(),
-                    if monitors.len() == 1 { "" } else { "s" }
-                ))
-                .font(style(11.5, 450.0))
-                .color(p.muted),
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(format!(
+                            "{} monitor{}",
+                            monitors.len(),
+                            if monitors.len() == 1 { "" } else { "s" }
+                        ))
+                        .font(style(11.5, 450.0))
+                        .color(p.muted),
+                    )
+                    .child(if monitors.len() > 1 { side_chip } else { el() }),
             ),
     );
     if monitors.len() <= 1 {
@@ -833,7 +865,7 @@ fn display_block(s: &UiState, p: &Palette) -> El {
         );
     } else {
         for m in monitors {
-            let selected = m.index == selected_idx;
+            let selected = !side_by_side && m.index == selected_idx;
             let idx = m.index;
             block = block.child(
                 row()
@@ -1439,6 +1471,7 @@ mod tests {
             "Crisp quality",
             "Display 1 (1920×1080)",
             "Display 2 (1440×900)",
+            "Side by side (all displays)",
             "Copy invite link",
             "Forget trusted devices",
         ] {
@@ -1461,6 +1494,7 @@ mod tests {
             "quality-Balanced",
             "display-0",
             "display-1",
+            "display-side",
             "copy-link",
             "trusted-devices",
             "forget-trusted",
@@ -1506,9 +1540,18 @@ mod tests {
         tap(&mut rt, "display-1");
         assert_eq!(rt.state.shared.current_monitor_idx(), 1);
         assert_eq!(rt.state.snap.monitor_idx, 1);
+        tap(&mut rt, "display-side");
+        assert!(rt.state.snap.side_by_side);
+        assert!(rt.state.shared.is_side_by_side());
+        tap(&mut rt, "display-side");
+        assert!(!rt.state.snap.side_by_side);
+        assert!(!rt.state.shared.is_side_by_side());
+        tap(&mut rt, "display-side");
+        assert!(rt.state.snap.side_by_side);
         tap(&mut rt, "display-0");
         assert_eq!(rt.state.shared.current_monitor_idx(), 0);
         assert_eq!(rt.state.snap.monitor_idx, 0);
+        assert!(!rt.state.snap.side_by_side);
     }
 
     #[test]

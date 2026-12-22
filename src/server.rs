@@ -22,10 +22,11 @@ use crate::crypto::{
     ARGON2_M_COST, ARGON2_P_COST, ARGON2_T_COST, AuthMode, ClientAuth, RecordCipher,
     ServerHandshake,
 };
-use crate::input::{KeyInput, MouseButton, PointerAction, PointerKind};
+use crate::input::{KeyInput, MouseButton, PointerAction, PointerKind, TouchAction, TouchPoint};
+use crate::monitors::DisplayMode;
 use crate::protocol::{
-    ClientMessage, crypto_error_json, crypto_hello_json, crypto_ready_json, hello_json, pong_json,
-    trust_error_json, trusted_json, untrusted_json,
+    ClientMessage, crypto_error_json, crypto_hello_json, crypto_ready_json, display_state_json,
+    hello_json, pong_json, trust_error_json, trusted_json, untrusted_json,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -618,8 +619,8 @@ fn handle_client_text(
             ..
         }) => {
             if let Some(parsed_action) = PointerAction::parse(&action) {
-                if let Some(monitor) = shared.current_monitor() {
-                    shared.input.handle_pointer(
+                if let Some(layout) = shared.current_layout() {
+                    shared.input.handle_pointer_with_layout(
                         client_id,
                         parsed_action,
                         x,
@@ -627,13 +628,46 @@ fn handle_client_text(
                         MouseButton::parse(button.as_deref()),
                         PointerKind::parse(pointer.as_deref()),
                         pressure.unwrap_or(0.0),
-                        &monitor,
+                        &layout,
                     );
                     // Let the capture thread react to the new pointer sample
                     // immediately instead of waiting for its next timer tick.
                     shared.wake_capture();
                 }
             }
+            None
+        }
+        Ok(ClientMessage::Touch { action, points }) => {
+            if let Some(parsed_action) = TouchAction::parse(&action) {
+                if !points.is_empty() || parsed_action == TouchAction::Cancel {
+                    let mapped: Vec<TouchPoint> = points
+                        .iter()
+                        .map(|p| TouchPoint {
+                            id: p.id,
+                            x: p.x,
+                            y: p.y,
+                            pressure: p.pressure.unwrap_or(0.5),
+                        })
+                        .collect();
+                    if let Some(layout) = shared.current_layout() {
+                        shared
+                            .input
+                            .handle_touch(client_id, parsed_action, &mapped, &layout);
+                        shared.wake_capture();
+                    }
+                }
+            }
+            None
+        }
+        Ok(ClientMessage::Display { mode, monitor }) => {
+            let parsed_mode = match mode.as_deref() {
+                Some(value) => match DisplayMode::parse(value) {
+                    Some(parsed) => Some(parsed),
+                    None => return None,
+                },
+                None => None,
+            };
+            shared.apply_display_selection(parsed_mode, monitor);
             None
         }
         Ok(ClientMessage::Key {
@@ -769,6 +803,7 @@ async fn run_connection(
     // Subscribe before registering the client so a wake-up frame produced by
     // the capture/encoder threads cannot slip past this receiver.
     let mut stream_rx = shared.stream_tx.subscribe();
+    let mut display_rx = shared.subscribe_display();
     let encrypted = transport.is_encrypted();
     let _guard = ClientGuard::new(shared.clone(), client_id, band_ok, encrypted);
     shared.request_keyframe();
@@ -778,7 +813,15 @@ async fn run_connection(
     };
 
     let (sw, sh) = shared.stream_dimensions();
-    let hello = hello_json(APP_VERSION, sw, sh, shared.current_monitor_idx());
+    let hello = hello_json(
+        APP_VERSION,
+        sw,
+        sh,
+        shared.current_monitor_idx(),
+        shared.display_mode(),
+        &shared.monitors,
+        shared.input.supports_touch(),
+    );
     if !outbound.send_text(&mut sender, hello).await {
         return;
     }
@@ -832,6 +875,22 @@ async fn run_connection(
                         let _ = sender.send(Message::Close(None)).await;
                         break;
                     }
+                }
+            }
+            res = display_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                let (sw, sh) = shared.stream_dimensions();
+                let text = display_state_json(
+                    sw,
+                    sh,
+                    shared.current_monitor_idx(),
+                    shared.display_mode(),
+                    &shared.monitors,
+                );
+                if !outbound.send_text(&mut sender, text).await {
+                    break;
                 }
             }
             res = shutdown.changed() => {
@@ -1484,6 +1543,99 @@ Connection: close
         );
     }
 
+    #[test]
+    fn display_and_touch_messages_switch_layout_and_update_pointer_focus() {
+        let shared = AppShared::new_live(
+            vec![
+                MonitorInfo {
+                    index: 0,
+                    device: "LEFT".into(),
+                    x: 0,
+                    y: 0,
+                    width: 320,
+                    height: 180,
+                    primary: true,
+                },
+                MonitorInfo {
+                    index: 1,
+                    device: "RIGHT".into(),
+                    x: 320,
+                    y: 0,
+                    width: 640,
+                    height: 360,
+                    primary: false,
+                },
+            ],
+            "TESTAB".into(),
+            0,
+            "127.0.0.1".into(),
+            Quality::Balanced,
+            0,
+            false,
+        );
+        let mut trusted_id = None;
+        let reply = handle_client_text(
+            r#"{"type":"display","mode":"side_by_side"}"#,
+            &shared,
+            3,
+            &mut trusted_id,
+        );
+        assert!(reply.is_none());
+        assert!(shared.is_side_by_side());
+        assert_eq!(shared.stream_dimensions(), (960, 360));
+        assert_eq!(
+            shared.capture_status.lock().unwrap().as_str(),
+            "Switching to side by side (2 displays)…"
+        );
+
+        handle_client_text(
+            r#"{"type":"display","mode":"single","monitor":1}"#,
+            &shared,
+            3,
+            &mut trusted_id,
+        );
+        assert!(!shared.is_side_by_side());
+        assert_eq!(shared.current_monitor_idx(), 1);
+        assert_eq!(shared.stream_dimensions(), (640, 360));
+        handle_client_text(
+            r#"{"type":"display","mode":"nonsense","monitor":0}"#,
+            &shared,
+            3,
+            &mut trusted_id,
+        );
+        assert_eq!(shared.current_monitor_idx(), 1);
+
+        // Touch messages update the pen focus/wake capture even while input is
+        // paused; no OS touch is injected because input_enabled is false.
+        let epoch = shared.capture_wake_epoch();
+        let reply = handle_client_text(
+            r#"{"type":"touch","action":"down","points":[{"id":4,"x":0.25,"y":0.75,"pressure":0.6}]}"#,
+            &shared,
+            3,
+            &mut trusted_id,
+        );
+        assert!(reply.is_none());
+        assert_eq!(shared.capture_wake_epoch(), epoch + 1);
+        let pen = shared.input.pen_snapshot();
+        assert!(pen.active && pen.pointer == PointerKind::Touch);
+        assert!((pen.x - 0.25).abs() < 1e-4 && (pen.y - 0.75).abs() < 1e-4);
+
+        let epoch = shared.capture_wake_epoch();
+        for junk in [
+            r#"{"type":"touch","action":"down","points":[]}"#,
+            r#"{"type":"touch","action":"bogus","points":[{"id":1,"x":0.5,"y":0.5}]}"#,
+            r#"{"type":"display","mode":"nonsense"}"#,
+        ] {
+            let reply = handle_client_text(junk, &shared, 3, &mut trusted_id);
+            assert!(reply.is_none());
+        }
+        assert_eq!(
+            shared.capture_wake_epoch(),
+            epoch,
+            "malformed display/touch messages must not wake capture"
+        );
+    }
+
     fn encrypted_shared() -> Arc<AppShared> {
         AppShared::new_live(
             test_monitors(),
@@ -1618,6 +1770,30 @@ Connection: close
         let hello_msg = recv_decrypted(&mut ws, &mut session).await;
         assert_eq!(hello_msg["type"], "hello");
         assert_eq!(hello_msg["protocol"], 1);
+        assert_eq!(hello_msg["mode"], "single");
+        assert_eq!(hello_msg["monitors"].as_array().unwrap().len(), 1);
+        assert!(hello_msg["native_touch"].is_boolean());
+
+        // Display selection is broadcast inside the encrypted transport and
+        // updates every client's geometry state.
+        send_encrypted(
+            &mut ws,
+            &mut session,
+            serde_json::json!({"type": "display", "mode": "side_by_side"}),
+        )
+        .await;
+        let display = recv_decrypted(&mut ws, &mut session).await;
+        assert_eq!(display["type"], "display");
+        assert_eq!(display["mode"], "side_by_side");
+        send_encrypted(
+            &mut ws,
+            &mut session,
+            serde_json::json!({"type": "display", "mode": "single", "monitor": 0}),
+        )
+        .await;
+        let display = recv_decrypted(&mut ws, &mut session).await;
+        assert_eq!(display["type"], "display");
+        assert_eq!(display["mode"], "single");
 
         // Encrypted JSON ping/pong.
         send_encrypted(

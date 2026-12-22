@@ -1,18 +1,25 @@
-//! Windows input injection through SendInput: mouse, wheel, keyboard keys,
-//! shortcuts and Unicode text.
+//! Windows input injection through SendInput (mouse, wheel, keyboard keys,
+//! shortcuts, Unicode text) and InjectTouchInput (native multi-touch contacts).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use windows_sys::Win32::Foundation::{GetLastError, POINT, RECT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     SendInput,
 };
+use windows_sys::Win32::UI::Input::Pointer::{
+    InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
+    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+    POINTER_TOUCH_INFO, TOUCH_FEEDBACK_NONE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetSystemMetrics, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 
-use super::{KeyInput, MouseEvent, MouseSink};
+use super::{KeyInput, MouseEvent, MouseSink, TouchContact, TouchPhase};
 
 const VK_BACK: u16 = 0x08;
 const VK_TAB: u16 = 0x09;
@@ -315,8 +322,73 @@ fn resolve_virtual_key(key: &KeyInput) -> Option<u16> {
     }
 }
 
-/// Real Windows SendInput backend. Event flags are the portable FLAG_* values,
-/// whose numeric values match MOUSEEVENTF_*.
+const TOUCH_MASK_CONTACTAREA: u32 = 0x0000_0001;
+const TOUCH_MASK_ORIENTATION: u32 = 0x0000_0002;
+const TOUCH_MASK_PRESSURE: u32 = 0x0000_0004;
+
+fn ensure_touch_injection() -> Result<(), String> {
+    static READY: OnceLock<Result<(), String>> = OnceLock::new();
+    READY
+        .get_or_init(|| {
+            let ok = unsafe {
+                InitializeTouchInjection(super::MAX_TOUCH_CONTACTS as u32, TOUCH_FEEDBACK_NONE)
+            };
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "InitializeTouchInjection failed (Windows error {})",
+                    unsafe { GetLastError() }
+                ))
+            }
+        })
+        .clone()
+}
+
+fn touch_pointer_flags(phase: TouchPhase) -> u32 {
+    match phase {
+        TouchPhase::Down => POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+        TouchPhase::Move => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+        TouchPhase::Up => POINTER_FLAG_UP,
+        TouchPhase::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+    }
+}
+
+/// Build one `POINTER_TOUCH_INFO` entry without injecting anything (pure, so
+/// tests can validate coordinates/flags without touching the real desktop).
+fn touch_pointer_info(contact: &TouchContact) -> POINTER_TOUCH_INFO {
+    let x = contact.x;
+    let y = contact.y;
+    let pressure = (contact.pressure.clamp(0.0, 1.0) * 32_000.0).round() as u32;
+    POINTER_TOUCH_INFO {
+        pointerInfo: windows_sys::Win32::UI::Input::Pointer::POINTER_INFO {
+            pointerType: PT_TOUCH,
+            pointerId: contact.id,
+            pointerFlags: touch_pointer_flags(contact.phase),
+            ptPixelLocation: POINT { x, y },
+            ..Default::default()
+        },
+        touchFlags: 0,
+        touchMask: TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE,
+        rcContact: RECT {
+            left: x - 2,
+            top: y - 2,
+            right: x + 2,
+            bottom: y + 2,
+        },
+        rcContactRaw: RECT {
+            left: x - 2,
+            top: y - 2,
+            right: x + 2,
+            bottom: y + 2,
+        },
+        orientation: 90,
+        pressure,
+    }
+}
+
+/// Real Windows SendInput / touch-injection backend. Mouse event flags are the
+/// portable FLAG_* values, whose numeric values match MOUSEEVENTF_*.
 pub struct SendInputSink;
 
 impl MouseSink for SendInputSink {
@@ -413,6 +485,34 @@ impl MouseSink for SendInputSink {
         }
         chunked_send(&inputs)
     }
+
+    fn supports_touch(&self) -> bool {
+        true
+    }
+
+    fn send_touch(&self, contacts: &[TouchContact]) -> Result<(), String> {
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        if contacts.len() > super::MAX_TOUCH_CONTACTS {
+            return Err(format!(
+                "too many touch contacts: {} (max {})",
+                contacts.len(),
+                super::MAX_TOUCH_CONTACTS
+            ));
+        }
+        ensure_touch_injection()?;
+        let infos: Vec<POINTER_TOUCH_INFO> = contacts.iter().map(touch_pointer_info).collect();
+        let ok = unsafe { InjectTouchInput(infos.len() as u32, infos.as_ptr()) };
+        if ok == 0 {
+            Err(format!(
+                "InjectTouchInput failed (Windows error {})",
+                unsafe { GetLastError() }
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub fn default_sink() -> Arc<dyn MouseSink> {
@@ -459,6 +559,66 @@ mod tests {
         assert_eq!(ki(4).dwFlags & KEYEVENTF_KEYUP, KEYEVENTF_KEYUP);
         assert_eq!(ki(5).wVk, VK_LCONTROL);
         assert_eq!(ki(5).dwFlags & KEYEVENTF_KEYUP, KEYEVENTF_KEYUP);
+    }
+
+    #[test]
+    fn touch_pointer_info_sets_native_flags_and_contact_rect() {
+        let down = touch_pointer_info(&TouchContact {
+            id: 1,
+            x: 400,
+            y: 300,
+            pressure: 0.5,
+            phase: TouchPhase::Down,
+        });
+        assert_eq!(down.pointerInfo.pointerType, PT_TOUCH);
+        assert_eq!(down.pointerInfo.pointerId, 1);
+        assert_eq!(down.pointerInfo.ptPixelLocation.x, 400);
+        assert_eq!(down.pointerInfo.ptPixelLocation.y, 300);
+        assert_eq!(
+            down.pointerInfo.pointerFlags,
+            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        );
+        assert_eq!(down.rcContact.left, 398);
+        assert_eq!(down.rcContact.right, 402);
+        assert_eq!(down.rcContact.top, 298);
+        assert_eq!(down.rcContact.bottom, 302);
+        assert_eq!(down.pressure, 16_000);
+        assert_ne!(down.touchMask & TOUCH_MASK_CONTACTAREA, 0);
+
+        let moved = touch_pointer_info(&TouchContact {
+            id: 1,
+            x: 410,
+            y: 300,
+            pressure: 0.5,
+            phase: TouchPhase::Move,
+        });
+        assert_eq!(
+            moved.pointerInfo.pointerFlags,
+            POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        );
+        let up = touch_pointer_info(&TouchContact {
+            id: 1,
+            x: 410,
+            y: 300,
+            pressure: 0.0,
+            phase: TouchPhase::Up,
+        });
+        assert_eq!(up.pointerInfo.pointerFlags, POINTER_FLAG_UP);
+        let cancel = touch_pointer_info(&TouchContact {
+            id: 1,
+            x: 410,
+            y: 300,
+            pressure: 0.0,
+            phase: TouchPhase::Cancel,
+        });
+        assert_eq!(
+            cancel.pointerInfo.pointerFlags,
+            POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+        );
+        assert_eq!(
+            touch_pointer_flags(TouchPhase::Down),
+            down.pointerInfo.pointerFlags
+        );
     }
 
     #[test]

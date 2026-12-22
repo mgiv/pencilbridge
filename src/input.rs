@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::monitors::MonitorInfo;
+use crate::monitors::{DisplayLayout, MonitorInfo};
 
 // Platform-neutral mouse event flags. The numeric values intentionally match
 // the Windows SendInput MOUSEEVENTF_* constants so the Windows backend can pass
@@ -169,6 +169,57 @@ impl KeyInput {
 pub const MAX_TEXT_CHARS: usize = 1024;
 /// Maximum wheel notches accepted in one `scroll` client message per axis.
 pub const MAX_SCROLL_NOTCHES: i32 = 20;
+/// Maximum simultaneous native touch contacts injected on the PC.
+pub const MAX_TOUCH_CONTACTS: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchAction {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+impl TouchAction {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "down" | "start" => Some(Self::Down),
+            "move" => Some(Self::Move),
+            "up" | "end" => Some(Self::Up),
+            "cancel" => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+/// One touch contact from a browser `touch` message. Coordinates are
+/// normalized over the composed stream canvas (0..1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchPoint {
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub pressure: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+/// One contact in a complete native touch frame. `id` is the backend contact
+/// slot (0..MAX_TOUCH_CONTACTS) and x/y are physical desktop pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchContact {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub pressure: f32,
+    pub phase: TouchPhase,
+}
 
 /// Platform input backend, abstracted so state transitions can be unit tested
 /// and so each OS only implements event injection and the virtual-screen rect.
@@ -192,6 +243,19 @@ pub trait MouseSink: Send + Sync {
     /// scrolls right.
     fn send_scroll(&self, _dx: i32, _dy: i32) -> Result<(), String> {
         Err("scroll input injection is not implemented on this platform yet".to_owned())
+    }
+
+    /// Whether this backend can inject native multi-touch contacts (Windows
+    /// touch injection). Backends without it use the browser's fallback
+    /// mouse/wheel remote gestures.
+    fn supports_touch(&self) -> bool {
+        false
+    }
+
+    /// Inject one complete native touch frame. Every active contact must be
+    /// present; ending contacts use `Up`/`Cancel`, continuing contacts `Move`.
+    fn send_touch(&self, _contacts: &[TouchContact]) -> Result<(), String> {
+        Err("native touch input injection is not implemented on this platform yet".to_owned())
     }
 }
 
@@ -430,7 +494,7 @@ impl Default for CursorSnapshot {
 }
 
 struct CursorInner {
-    monitor: Option<(i32, i32, u32, u32)>,
+    layout: Option<DisplayLayout>,
     active: bool,
     x: f32,
     y: f32,
@@ -455,7 +519,7 @@ impl CursorTracker {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(CursorInner {
-                monitor: None,
+                layout: None,
                 active: false,
                 x: 0.5,
                 y: 0.5,
@@ -468,28 +532,24 @@ impl CursorTracker {
         }
     }
 
-    /// Feed the latest global cursor sample for the captured monitor. `None`
-    /// means the cursor is hidden or unavailable (e.g. another monitor).
-    /// Returns true when the cursor is inside the monitor and moved since the
-    /// previous sample (including first appearance).
+    /// Feed the latest global cursor sample for the captured display layout.
+    /// `None` means the cursor is hidden or unavailable. Returns true when the
+    /// cursor lies inside one of the panels and moved since the previous sample
+    /// (including first appearance).
     pub fn update(
         &self,
-        monitor: &MonitorInfo,
+        layout: &DisplayLayout,
         position: Option<(i32, i32)>,
         now: Instant,
     ) -> bool {
-        let key = (monitor.x, monitor.y, monitor.width, monitor.height);
-        let inside = position.filter(|&(px, py)| {
-            monitor.width > 0
-                && monitor.height > 0
-                && px >= monitor.x
-                && py >= monitor.y
-                && (px as i64) < monitor.x as i64 + monitor.width as i64
-                && (py as i64) < monitor.y as i64 + monitor.height as i64
+        let mapped = position.and_then(|(px, py)| {
+            layout
+                .cursor_normalized(px, py)
+                .map(|(nx, ny)| (px, py, nx, ny))
         });
         let mut p = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if p.monitor != Some(key) {
-            p.monitor = Some(key);
+        if p.layout.as_ref() != Some(layout) {
+            p.layout = Some(layout.clone());
             p.active = false;
             p.vx = 0.0;
             p.vy = 0.0;
@@ -497,7 +557,7 @@ impl CursorTracker {
             p.last_motion = None;
             p.last_px = None;
         }
-        let Some((px, py)) = inside else {
+        let Some((px, py, nx, ny)) = mapped else {
             p.active = false;
             p.vx = 0.0;
             p.vy = 0.0;
@@ -506,10 +566,6 @@ impl CursorTracker {
             p.last_px = None;
             return false;
         };
-        let w = monitor.width.saturating_sub(1).max(1) as f32;
-        let h = monitor.height.saturating_sub(1).max(1) as f32;
-        let nx = ((px - monitor.x) as f32 / w).clamp(0.0, 1.0);
-        let ny = ((py - monitor.y) as f32 / h).clamp(0.0, 1.0);
         let first = !p.active;
         let same_px = p.last_px == Some((px, py));
         let moved = first || !same_px;
@@ -566,7 +622,7 @@ impl CursorTracker {
 
     pub fn reset(&self) {
         let mut p = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        p.monitor = None;
+        p.layout = None;
         p.active = false;
         p.vx = 0.0;
         p.vy = 0.0;
@@ -594,11 +650,40 @@ struct InjectState {
     last_norm: Option<(i32, i32)>,
 }
 
-/// Owns the OS mouse button state and turns authenticated pointer messages
-/// into absolute mouse input on the selected display.
+struct TouchContactState {
+    client_id: u64,
+    browser_id: u32,
+    slot: u32,
+    x_norm: f32,
+    y_norm: f32,
+    x_px: i32,
+    y_px: i32,
+    pressure: f32,
+}
+
+impl TouchContactState {
+    fn contact(&self, phase: TouchPhase) -> TouchContact {
+        TouchContact {
+            id: self.slot,
+            x: self.x_px,
+            y: self.y_px,
+            pressure: self.pressure,
+            phase,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TouchState {
+    contacts: Vec<TouchContactState>,
+}
+
+/// Owns the OS mouse/touch button state and turns authenticated pointer
+/// messages into absolute input on the selected display(s).
 pub struct InputHub {
     enabled: AtomicBool,
     state: Mutex<InjectState>,
+    touches: Mutex<TouchState>,
     sink: Arc<dyn MouseSink>,
     pen: PenTracker,
     cursor: CursorTracker,
@@ -614,6 +699,7 @@ impl InputHub {
         Self {
             enabled: AtomicBool::new(enabled),
             state: Mutex::new(InjectState::default()),
+            touches: Mutex::new(TouchState::default()),
             sink,
             pen: PenTracker::new(),
             cursor: CursorTracker::new(),
@@ -649,18 +735,284 @@ impl InputHub {
         self.pen.snapshot(Instant::now())
     }
 
-    /// Feed the capture thread's latest real-cursor sample for the selected
-    /// monitor. Does not touch the OS input queue.
+    /// Feed the capture thread's latest real-cursor sample for the active
+    /// display layout. Does not touch the OS input queue.
+    pub fn update_cursor_position_layout(
+        &self,
+        layout: &DisplayLayout,
+        position: Option<(i32, i32)>,
+    ) -> bool {
+        self.cursor.update(layout, position, Instant::now())
+    }
+
+    /// Feed the capture thread's latest real-cursor sample for one monitor.
     pub fn update_cursor_position(
         &self,
         monitor: &MonitorInfo,
         position: Option<(i32, i32)>,
     ) -> bool {
-        self.cursor.update(monitor, position, Instant::now())
+        self.cursor
+            .update(&DisplayLayout::single(monitor), position, Instant::now())
+    }
+
+    pub fn reset_cursor(&self) {
+        self.cursor.reset();
     }
 
     pub fn cursor_snapshot(&self) -> CursorSnapshot {
         self.cursor.snapshot(Instant::now())
+    }
+
+    /// True when the platform backend injects native touch contacts.
+    pub fn supports_touch(&self) -> bool {
+        self.sink.supports_touch()
+    }
+
+    fn free_touch_slot(contacts: &[TouchContactState]) -> Option<u32> {
+        (0..MAX_TOUCH_CONTACTS as u32).find(|slot| contacts.iter().all(|c| c.slot != *slot))
+    }
+
+    fn sanitize_touch_point(point: &TouchPoint) -> TouchPoint {
+        TouchPoint {
+            id: point.id,
+            x: if point.x.is_finite() {
+                point.x.clamp(0.0, 1.0)
+            } else {
+                0.5
+            },
+            y: if point.y.is_finite() {
+                point.y.clamp(0.0, 1.0)
+            } else {
+                0.5
+            },
+            pressure: if point.pressure.is_finite() {
+                point.pressure.clamp(0.0, 1.0)
+            } else {
+                0.5
+            },
+        }
+    }
+
+    /// Forward a native multi-touch frame from an authenticated client. Points
+    /// are normalized over the stream canvas and mapped through `layout` onto
+    /// the physical displays. Each backend call receives every active contact so
+    /// Windows InjectTouchInput can track multi-finger gestures atomically.
+    pub fn handle_touch(
+        &self,
+        client_id: u64,
+        action: TouchAction,
+        points: &[TouchPoint],
+        layout: &DisplayLayout,
+    ) {
+        let points: Vec<TouchPoint> = points
+            .iter()
+            .take(MAX_TOUCH_CONTACTS)
+            .map(Self::sanitize_touch_point)
+            .collect();
+        if let Some(first) = points.first() {
+            let pointer_action = match action {
+                TouchAction::Down => PointerAction::Down,
+                TouchAction::Move => PointerAction::Move,
+                TouchAction::Up => PointerAction::Up,
+                TouchAction::Cancel => PointerAction::Cancel,
+            };
+            self.pen.update(
+                pointer_action,
+                first.x,
+                first.y,
+                first.pressure,
+                PointerKind::Touch,
+                MouseButton::Left,
+                Instant::now(),
+            );
+        }
+        if !self.enabled() {
+            return;
+        }
+        if points.is_empty() && action != TouchAction::Cancel {
+            return;
+        }
+        let mut state = self.touches.lock().unwrap_or_else(|e| e.into_inner());
+        match action {
+            TouchAction::Down => {
+                let mut new_slots: Vec<u32> = Vec::new();
+                for p in &points {
+                    if let Some(existing) = state
+                        .contacts
+                        .iter_mut()
+                        .find(|c| c.client_id == client_id && c.browser_id == p.id)
+                    {
+                        let (px, py) = layout.point_pixel(p.x, p.y).unwrap_or((0, 0));
+                        existing.x_norm = p.x;
+                        existing.y_norm = p.y;
+                        existing.x_px = px;
+                        existing.y_px = py;
+                        existing.pressure = p.pressure;
+                    } else if let Some(slot) = Self::free_touch_slot(&state.contacts) {
+                        let (px, py) = layout.point_pixel(p.x, p.y).unwrap_or((0, 0));
+                        state.contacts.push(TouchContactState {
+                            client_id,
+                            browser_id: p.id,
+                            slot,
+                            x_norm: p.x,
+                            y_norm: p.y,
+                            x_px: px,
+                            y_px: py,
+                            pressure: p.pressure,
+                        });
+                        new_slots.push(slot);
+                    }
+                }
+                if new_slots.is_empty() && points.is_empty() {
+                    return;
+                }
+                let frame: Vec<TouchContact> = state
+                    .contacts
+                    .iter()
+                    .map(|c| {
+                        let phase = if new_slots.contains(&c.slot) {
+                            TouchPhase::Down
+                        } else {
+                            TouchPhase::Move
+                        };
+                        c.contact(phase)
+                    })
+                    .collect();
+                let result = self.sink.send_touch(&frame);
+                if result.is_err() && !new_slots.is_empty() {
+                    let failed = new_slots;
+                    state
+                        .contacts
+                        .retain(|c| !(c.client_id == client_id && failed.contains(&c.slot)));
+                }
+                drop(state);
+                self.record_error(result);
+            }
+            TouchAction::Move => {
+                let mut updated = false;
+                for p in &points {
+                    if let Some(existing) = state
+                        .contacts
+                        .iter_mut()
+                        .find(|c| c.client_id == client_id && c.browser_id == p.id)
+                    {
+                        let (px, py) = layout.point_pixel(p.x, p.y).unwrap_or((0, 0));
+                        existing.x_norm = p.x;
+                        existing.y_norm = p.y;
+                        existing.x_px = px;
+                        existing.y_px = py;
+                        existing.pressure = p.pressure;
+                        updated = true;
+                    }
+                }
+                if !updated || state.contacts.is_empty() {
+                    return;
+                }
+                let frame: Vec<TouchContact> = state
+                    .contacts
+                    .iter()
+                    .map(|c| c.contact(TouchPhase::Move))
+                    .collect();
+                let result = self.sink.send_touch(&frame);
+                drop(state);
+                self.record_error(result);
+            }
+            TouchAction::Up => {
+                let mut ended = Vec::new();
+                for p in &points {
+                    if let Some(pos) = state
+                        .contacts
+                        .iter()
+                        .position(|c| c.client_id == client_id && c.browser_id == p.id)
+                    {
+                        let mut ended_state = state.contacts.remove(pos);
+                        let (px, py) = layout.point_pixel(p.x, p.y).unwrap_or((0, 0));
+                        ended_state.x_norm = p.x;
+                        ended_state.y_norm = p.y;
+                        ended_state.x_px = px;
+                        ended_state.y_px = py;
+                        if p.pressure > 0.0 {
+                            ended_state.pressure = p.pressure;
+                        }
+                        ended.push(ended_state.contact(TouchPhase::Up));
+                    }
+                }
+                if ended.is_empty() {
+                    return;
+                }
+                let mut frame: Vec<TouchContact> = state
+                    .contacts
+                    .iter()
+                    .map(|c| c.contact(TouchPhase::Move))
+                    .collect();
+                frame.extend(ended);
+                let result = self.sink.send_touch(&frame);
+                drop(state);
+                self.record_error(result);
+            }
+            TouchAction::Cancel => {
+                let only_ids: Option<Vec<u32>> = if points.is_empty() {
+                    None
+                } else {
+                    Some(points.iter().map(|p| p.id).collect())
+                };
+                let mut remaining = Vec::with_capacity(state.contacts.len());
+                let mut ended = Vec::new();
+                for c in state.contacts.drain(..) {
+                    let owned = c.client_id == client_id;
+                    let matches = owned
+                        && only_ids
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(&c.browser_id));
+                    if matches {
+                        ended.push(c.contact(TouchPhase::Cancel));
+                    } else {
+                        remaining.push(c);
+                    }
+                }
+                state.contacts = remaining;
+                if ended.is_empty() {
+                    return;
+                }
+                let mut frame: Vec<TouchContact> = state
+                    .contacts
+                    .iter()
+                    .map(|c| c.contact(TouchPhase::Move))
+                    .collect();
+                frame.extend(ended);
+                let result = self.sink.send_touch(&frame);
+                drop(state);
+                self.record_error(result);
+            }
+        }
+    }
+
+    /// Lift every active touch contact (optionally only one client's) so a
+    /// disconnect, pause or display switch can never leave a finger stuck down.
+    fn release_touches(&self, client_id: Option<u64>, phase: TouchPhase) {
+        let mut state = self.touches.lock().unwrap_or_else(|e| e.into_inner());
+        let mut remaining = Vec::with_capacity(state.contacts.len());
+        let mut ended = Vec::new();
+        for c in state.contacts.drain(..) {
+            if client_id.is_none_or(|id| c.client_id == id) {
+                ended.push(c.contact(phase));
+            } else {
+                remaining.push(c);
+            }
+        }
+        state.contacts = remaining;
+        if ended.is_empty() {
+            return;
+        }
+        let mut frame: Vec<TouchContact> = state
+            .contacts
+            .iter()
+            .map(|c| c.contact(TouchPhase::Move))
+            .collect();
+        frame.extend(ended);
+        let result = self.sink.send_touch(&frame);
+        drop(state);
+        self.record_error(result);
     }
 
     /// Forward one remote keyboard shortcut/key tap from an authenticated
@@ -716,9 +1068,11 @@ impl InputHub {
             .map(|a| (a.client_id, a.button))
     }
 
-    /// Handle a pointer sample from a WebSocket client.
+    /// Handle a pointer sample from a WebSocket client. Coordinates are
+    /// normalized over the active display layout; `layout` maps them to the
+    /// target monitor's physical pixels (including side-by-side panels).
     #[allow(clippy::too_many_arguments)]
-    pub fn handle_pointer(
+    pub fn handle_pointer_with_layout(
         &self,
         client_id: u64,
         action: PointerAction,
@@ -727,7 +1081,7 @@ impl InputHub {
         button: MouseButton,
         pointer: PointerKind,
         pressure: f32,
-        monitor: &MonitorInfo,
+        layout: &DisplayLayout,
     ) {
         let x_norm = if x_norm.is_finite() {
             x_norm.clamp(0.0, 1.0)
@@ -755,7 +1109,9 @@ impl InputHub {
         if virtual_rect.2 <= 1 || virtual_rect.3 <= 1 {
             return;
         }
-        let (px, py) = monitor.pixel_at(x_norm, y_norm);
+        let Some((px, py)) = layout.point_pixel(x_norm, y_norm) else {
+            return;
+        };
         let (nx, ny) = to_virtual_absolute(px, py, virtual_rect);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match action {
@@ -804,24 +1160,36 @@ impl InputHub {
         }
     }
 
-    /// Release any held mouse button. Safe to call repeatedly.
-    pub fn release_all(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = st.active.take() {
-            if let Some((nx, ny)) = st.last_norm {
-                self.record_error(self.sink.send(&[
-                    move_event(0, nx, ny),
-                    move_event(active.button.up_flag(), nx, ny),
-                ]));
-            }
-        }
+    /// Handle a pointer sample from a WebSocket client on one monitor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_pointer(
+        &self,
+        client_id: u64,
+        action: PointerAction,
+        x_norm: f32,
+        y_norm: f32,
+        button: MouseButton,
+        pointer: PointerKind,
+        pressure: f32,
+        monitor: &MonitorInfo,
+    ) {
+        self.handle_pointer_with_layout(
+            client_id,
+            action,
+            x_norm,
+            y_norm,
+            button,
+            pointer,
+            pressure,
+            &DisplayLayout::single(monitor),
+        );
     }
 
-    /// Called when a client disconnects: releases the button only if that
-    /// client owns the active press.
-    pub fn client_disconnected(&self, client_id: u64) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.active.as_ref().is_some_and(|a| a.client_id == client_id) {
+    /// Release any held mouse button and lift all native touch contacts. Safe
+    /// to call repeatedly.
+    pub fn release_all(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(active) = st.active.take() {
                 if let Some((nx, ny)) = st.last_norm {
                     self.record_error(self.sink.send(&[
@@ -831,6 +1199,26 @@ impl InputHub {
                 }
             }
         }
+        self.release_touches(None, TouchPhase::Up);
+    }
+
+    /// Called when a client disconnects: releases the button and any touch
+    /// contacts owned by that client.
+    pub fn client_disconnected(&self, client_id: u64) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active.as_ref().is_some_and(|a| a.client_id == client_id) {
+                if let Some(active) = st.active.take() {
+                    if let Some((nx, ny)) = st.last_norm {
+                        self.record_error(self.sink.send(&[
+                            move_event(0, nx, ny),
+                            move_event(active.button.up_flag(), nx, ny),
+                        ]));
+                    }
+                }
+            }
+        }
+        self.release_touches(Some(client_id), TouchPhase::Up);
     }
 }
 
@@ -844,6 +1232,7 @@ mod tests {
         keys: Mutex<Vec<KeyInput>>,
         texts: Mutex<Vec<String>>,
         scrolls: Mutex<Vec<(i32, i32)>>,
+        touches: Mutex<Vec<Vec<TouchContact>>>,
     }
 
     impl RecordingSink {
@@ -854,6 +1243,7 @@ mod tests {
                 keys: Mutex::new(Vec::new()),
                 texts: Mutex::new(Vec::new()),
                 scrolls: Mutex::new(Vec::new()),
+                touches: Mutex::new(Vec::new()),
             })
         }
         fn take(&self) -> Vec<Vec<MouseEvent>> {
@@ -867,6 +1257,9 @@ mod tests {
         }
         fn take_scrolls(&self) -> Vec<(i32, i32)> {
             std::mem::take(&mut *self.scrolls.lock().unwrap())
+        }
+        fn take_touches(&self) -> Vec<Vec<TouchContact>> {
+            std::mem::take(&mut *self.touches.lock().unwrap())
         }
     }
 
@@ -888,6 +1281,13 @@ mod tests {
         }
         fn send_scroll(&self, dx: i32, dy: i32) -> Result<(), String> {
             self.scrolls.lock().unwrap().push((dx, dy));
+            Ok(())
+        }
+        fn supports_touch(&self) -> bool {
+            true
+        }
+        fn send_touch(&self, contacts: &[TouchContact]) -> Result<(), String> {
+            self.touches.lock().unwrap().push(contacts.to_vec());
             Ok(())
         }
     }
@@ -1155,12 +1555,13 @@ mod tests {
     fn cursor_tracker_maps_monitor_pixels_and_predicts_motion() {
         let tracker = CursorTracker::new();
         let m = monitor(); // x=1920, y=176, 1440x900
+        let layout = DisplayLayout::single(&m);
         let t0 = Instant::now();
-        assert!(!tracker.update(&m, None, t0));
+        assert!(!tracker.update(&layout, None, t0));
         assert!(!tracker.snapshot(t0).active);
 
         // Entering the monitor is a move; centre maps to ~0.5, 0.5.
-        assert!(tracker.update(&m, Some((1920 + 719, 176 + 449)), t0));
+        assert!(tracker.update(&layout, Some((1920 + 719, 176 + 449)), t0));
         let s = tracker.snapshot(t0);
         assert!(s.active);
         assert!((s.x - 0.5).abs() < 0.001 && (s.y - 0.5).abs() < 0.001);
@@ -1169,7 +1570,7 @@ mod tests {
 
         // Re-sampling the same pixel is not movement and clears lookahead.
         assert!(!tracker.update(
-            &m,
+            &layout,
             Some((1920 + 719, 176 + 449)),
             t0 + std::time::Duration::from_millis(8)
         ));
@@ -1180,24 +1581,227 @@ mod tests {
 
         // Moving right produces positive normalized velocity and fresh age.
         let t1 = t0 + std::time::Duration::from_millis(16);
-        assert!(tracker.update(&m, Some((1920 + 759, 176 + 449)), t1));
+        assert!(tracker.update(&layout, Some((1920 + 759, 176 + 449)), t1));
         let s = tracker.snapshot(t1);
         assert!(s.active && s.vx > 0.0 && s.vy.abs() < 1e-6);
         assert_eq!(s.age_ms, 0);
 
         // Hiding/leaving the captured monitor drops focus entirely.
-        assert!(!tracker.update(&m, None, t1 + std::time::Duration::from_millis(8)));
+        assert!(!tracker.update(&layout, None, t1 + std::time::Duration::from_millis(8)));
         assert!(
             !tracker
                 .snapshot(t1 + std::time::Duration::from_millis(8))
                 .active
         );
         assert!(!tracker.update(
-            &m,
+            &layout,
             Some((1920 + 1440, 176 + 10)),
             t1 + std::time::Duration::from_millis(16)
         ));
         assert!(!tracker.snapshot(t1).active);
+    }
+
+    fn two_monitors_side_by_side() -> (MonitorInfo, MonitorInfo, DisplayLayout) {
+        let left = MonitorInfo {
+            index: 0,
+            device: "LEFT".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        let right = MonitorInfo {
+            index: 1,
+            device: "RIGHT".into(),
+            x: 1920,
+            y: 176,
+            width: 1440,
+            height: 900,
+            primary: false,
+        };
+        let layout = DisplayLayout::side_by_side(&[left.clone(), right.clone()]);
+        (left, right, layout)
+    }
+
+    #[test]
+    fn cursor_tracker_maps_side_by_side_panels_into_the_composite() {
+        let (_left, _right, layout) = two_monitors_side_by_side();
+        let tracker = CursorTracker::new();
+        let t0 = Instant::now();
+        // Centre of the right-hand panel (physical x=1920+720, y=176+450).
+        assert!(tracker.update(&layout, Some((1920 + 720, 176 + 450)), t0));
+        let s = tracker.snapshot(t0);
+        assert!(s.active);
+        assert!((s.x - 0.786).abs() < 0.002, "x={}", s.x);
+        assert!((s.y - 0.417).abs() < 0.002, "y={}", s.y);
+        // Moving on the left panel updates the normalized composite position.
+        assert!(tracker.update(
+            &layout,
+            Some((960 + 120, 540)),
+            t0 + std::time::Duration::from_millis(16)
+        ));
+        let s = tracker.snapshot(t0 + std::time::Duration::from_millis(16));
+        assert!(s.x > 0.0 && s.x < 1920.0 / 3360.0);
+        assert!((s.y - 0.5).abs() < 0.002);
+    }
+
+    #[test]
+    fn native_touch_frames_include_all_contacts_and_release_cleanly() {
+        let (left, right, layout) = two_monitors_side_by_side();
+        let sink = RecordingSink::new((0, 0, 3360, 1080));
+        let hub = hub(&sink);
+        let p1 = TouchPoint {
+            id: 10,
+            x: 0.1,
+            y: 0.5,
+            pressure: 0.5,
+        };
+        let p2 = TouchPoint {
+            id: 11,
+            x: 0.8,
+            y: 0.5,
+            pressure: 0.7,
+        };
+
+        hub.handle_touch(1, TouchAction::Down, &[p1], &layout);
+        let frames = sink.take_touches();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 1);
+        assert_eq!(frames[0][0].id, 0);
+        assert_eq!(frames[0][0].phase, TouchPhase::Down);
+        let expect1 = layout.point_pixel(p1.x, p1.y).unwrap();
+        assert_eq!((frames[0][0].x, frames[0][0].y), expect1);
+        assert!(expect1.0 >= left.x && expect1.0 < left.x + left.width as i32);
+
+        // A second finger down sends both contacts: the first as UPDATE, the
+        // second as DOWN (Windows requires every active contact per frame).
+        hub.handle_touch(1, TouchAction::Down, &[p2], &layout);
+        let frames = sink.take_touches();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 2);
+        let first = frames[0].iter().find(|c| c.id == 0).unwrap();
+        let second = frames[0].iter().find(|c| c.id == 1).unwrap();
+        assert_eq!(first.phase, TouchPhase::Move);
+        assert_eq!(second.phase, TouchPhase::Down);
+        let expect2 = layout.point_pixel(p2.x, p2.y).unwrap();
+        assert_eq!((second.x, second.y), expect2);
+        assert!(expect2.0 >= right.x && expect2.0 < right.x + right.width as i32);
+
+        // Moving both contacts produces one synchronized update frame.
+        let p1m = TouchPoint { x: 0.12, ..p1 };
+        let p2m = TouchPoint { x: 0.82, ..p2 };
+        hub.handle_touch(1, TouchAction::Move, &[p1m, p2m], &layout);
+        let frames = sink.take_touches();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 2);
+        assert!(frames[0].iter().all(|c| c.phase == TouchPhase::Move));
+        assert_eq!(
+            (
+                frames[0].iter().find(|c| c.id == 1).unwrap().x,
+                frames[0].iter().find(|c| c.id == 1).unwrap().y
+            ),
+            layout.point_pixel(p2m.x, p2m.y).unwrap()
+        );
+
+        // Lifting one finger updates the remaining contact and lifts that slot.
+        hub.handle_touch(1, TouchAction::Up, &[p1m], &layout);
+        let frames = sink.take_touches();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 2);
+        assert_eq!(
+            frames[0].iter().find(|c| c.id == 0).unwrap().phase,
+            TouchPhase::Up
+        );
+        assert_eq!(
+            frames[0].iter().find(|c| c.id == 1).unwrap().phase,
+            TouchPhase::Move
+        );
+        hub.handle_touch(1, TouchAction::Up, &[p2m], &layout);
+        let frames = sink.take_touches();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 1);
+        assert_eq!(frames[0][0].phase, TouchPhase::Up);
+
+        // Cancel without points lifts every contact of that client.
+        hub.handle_touch(1, TouchAction::Down, &[p1, p2], &layout);
+        sink.take_touches();
+        hub.handle_touch(1, TouchAction::Cancel, &[], &layout);
+        let frames = sink.take_touches();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 2);
+        assert!(frames[0].iter().all(|c| c.phase == TouchPhase::Cancel));
+        hub.handle_touch(1, TouchAction::Move, &[p1m], &layout);
+        assert!(sink.take_touches().is_empty());
+
+        // Pausing lifts an active contact and ignores further touch input.
+        hub.handle_touch(1, TouchAction::Down, &[p1], &layout);
+        sink.take_touches();
+        hub.set_enabled(false);
+        let frames = sink.take_touches();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 1);
+        assert_eq!(frames[0][0].phase, TouchPhase::Up);
+        hub.handle_touch(1, TouchAction::Down, &[p1], &layout);
+        assert!(sink.take_touches().is_empty());
+
+        // Disconnecting one client lifts only its contacts; release_all lifts the rest.
+        hub.set_enabled(true);
+        let q1 = TouchPoint { id: 1, ..p1 };
+        let q2 = TouchPoint { id: 2, ..p2 };
+        hub.handle_touch(1, TouchAction::Down, &[q1], &layout);
+        hub.handle_touch(2, TouchAction::Down, &[q2], &layout);
+        sink.take_touches();
+        hub.client_disconnected(1);
+        let frames = sink.take_touches();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 2);
+        assert_eq!(
+            frames[0].iter().find(|c| c.id == 0).unwrap().phase,
+            TouchPhase::Up
+        );
+        assert_eq!(
+            frames[0].iter().find(|c| c.id == 1).unwrap().phase,
+            TouchPhase::Move
+        );
+        hub.release_all();
+        let frames = sink.take_touches();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0][0].id, 1);
+        assert_eq!(frames[0][0].phase, TouchPhase::Up);
+        assert_eq!(hub.pen_snapshot().pointer, PointerKind::Touch);
+    }
+
+    #[test]
+    fn pointer_messages_map_to_the_panel_under_side_by_side_coordinates() {
+        let (left, right, layout) = two_monitors_side_by_side();
+        let sink = RecordingSink::new((0, 0, 3360, 1080));
+        let hub = hub(&sink);
+        // Right half of the composite -> right monitor pixel/absolute coords.
+        hub.handle_pointer_with_layout(
+            1,
+            PointerAction::Down,
+            0.8,
+            0.5,
+            MouseButton::Left,
+            PointerKind::Pen,
+            0.5,
+            &layout,
+        );
+        let batches = sink.take();
+        assert_eq!(batches.len(), 1);
+        let (px, py) = layout.point_pixel(0.8, 0.5).unwrap();
+        assert!(px >= right.x && px < right.x + right.width as i32);
+        let expected = to_virtual_absolute(px, py, (0, 0, 3360, 1080));
+        assert_eq!((batches[0][1].dx, batches[0][1].dy), expected);
+        // Left half hits the left monitor.
+        let (px, py) = layout.point_pixel(0.1, 0.5).unwrap();
+        assert!(px >= left.x && px < left.x + left.width as i32);
+        assert!(py >= left.y && py < left.y + left.height as i32);
+        // Pen focus stays in composite normalized coordinates for the scheduler.
+        let pen = hub.pen_snapshot();
+        assert!((pen.x - 0.8).abs() < 1e-6);
+        assert!((pen.y - 0.5).abs() < 1e-6);
     }
 
     #[test]

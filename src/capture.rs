@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::app::AppShared;
+use crate::monitors::{DisplayLayout, DisplayMode};
 use crate::scheduler::TILE_SIZE;
 
 #[cfg(target_os = "windows")]
@@ -600,12 +601,87 @@ pub(crate) fn pointer_input_fresh(shared: &AppShared) -> bool {
     cursor.active && cursor.age_ms <= CURSOR_INPUT_RECENT_MS
 }
 
-/// Capture thread entry point. Recreates GDI resources and its small surface
-/// pool when the chosen monitor changes, publishes only frames whose pixels
-/// changed (or forced keyframes), and stops when AppShared::shutdown is requested.
+/// Compose per-monitor BGRA captures into the side-by-side canvas described
+/// by `layout`. Panels are placed at their canvas rectangles (top-aligned);
+/// uncovered canvas below shorter displays is opaque black.
+pub(crate) fn compose_side_by_side(
+    layout: &DisplayLayout,
+    sources: &[&[u8]],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if layout.panels.is_empty() {
+        return Err("no display panels to compose".into());
+    }
+    if layout.panels.len() != sources.len() {
+        return Err(format!(
+            "expected {} panel captures, got {}",
+            layout.panels.len(),
+            sources.len()
+        ));
+    }
+    let canvas_w = layout.width as usize;
+    let canvas_h = layout.height as usize;
+    let needed = canvas_w
+        .checked_mul(canvas_h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "composite canvas is too large".to_owned())?;
+    out.clear();
+    out.resize(needed, 0);
+    for pixel in out.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    for (i, panel) in layout.panels.iter().enumerate() {
+        let pw = panel.width as usize;
+        let ph = panel.height as usize;
+        let row_bytes = pw * 4;
+        let src_needed = pw
+            .checked_mul(ph)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| format!("panel {i} is too large"))?;
+        let src = sources[i];
+        if src.len() < src_needed {
+            return Err(format!(
+                "panel {i} capture too small ({} < {src_needed})",
+                src.len()
+            ));
+        }
+        let px = panel.x as usize;
+        let py = panel.y as usize;
+        if px + pw > canvas_w || py + ph > canvas_h {
+            return Err(format!("panel {i} lies outside the composite canvas"));
+        }
+        for row in 0..ph {
+            let dst_off = ((py + row) * canvas_w + px) * 4;
+            let src_off = row * row_bytes;
+            out[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+        }
+    }
+    Ok(())
+}
+
+fn layout_capture_status(layout: &DisplayLayout) -> String {
+    match layout.mode {
+        DisplayMode::Single => layout
+            .panels
+            .first()
+            .map(|p| format!("{} · capturing", p.monitor.label()))
+            .unwrap_or_else(|| "Capturing".into()),
+        DisplayMode::SideBySide => format!(
+            "Side by side · {} display{} · capturing",
+            layout.panels.len(),
+            if layout.panels.len() == 1 { "" } else { "s" }
+        ),
+    }
+}
+
+/// Capture thread entry point. Recreates platform capture resources when the
+/// selected display mode/monitor changes, composes side-by-side panels when
+/// enabled, publishes only frames whose pixels changed (or forced keyframes),
+/// and stops when AppShared::shutdown is requested.
 pub fn run_capture(shared: Arc<AppShared>) {
-    let mut current_idx: Option<usize> = None;
-    let mut session: Option<CaptureSession> = None;
+    let mut current_key: Option<(DisplayMode, usize)> = None;
+    let mut layout: Option<DisplayLayout> = None;
+    let mut sessions: Vec<CaptureSession> = Vec::new();
     let mut last_published: Option<Arc<RawFrame>> = None;
     let mut last_change = Instant::now() - Duration::from_secs(5);
     let mut frames_in_window: u64 = 0;
@@ -621,8 +697,9 @@ pub fn run_capture(shared: Arc<AppShared>) {
         if shared.is_sleeping() {
             // Idle sleep: release the screen DC, DIB pool and last raw frame, then
             // block until a client connects again or the app shuts down.
-            session = None;
-            current_idx = None;
+            sessions.clear();
+            current_key = None;
+            layout = None;
             last_published = None;
             shared.capture_fps_x10.store(0, Ordering::Relaxed);
             if shared.park_buffer() {
@@ -641,8 +718,9 @@ pub fn run_capture(shared: Arc<AppShared>) {
             // Hidden window and no tablet: nobody consumes frames. Release the
             // screen DC, DIB pool and buffered frame, then park until a client
             // connects or the desktop window becomes visible again.
-            session = None;
-            current_idx = None;
+            sessions.clear();
+            current_key = None;
+            layout = None;
             last_published = None;
             shared.frames.clear_latest();
             shared.capture_fps_x10.store(0, Ordering::Relaxed);
@@ -666,30 +744,40 @@ pub fn run_capture(shared: Arc<AppShared>) {
             window_start = now;
         }
 
-        let wanted = shared.current_monitor_idx();
-        if current_idx != Some(wanted) {
-            current_idx = Some(wanted);
-            session = None;
+        let wanted = shared.display_signature();
+        if current_key != Some(wanted) {
+            current_key = Some(wanted);
+            sessions.clear();
+            layout = None;
             last_published = None;
             last_change = now - Duration::from_secs(5);
-            let Some(monitor) = shared.monitors.get(wanted).cloned() else {
+            let Some(new_layout) = shared.current_layout() else {
+                current_key = None;
                 shared.set_capture_error("No display is available to capture");
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             };
-            match CaptureSession::new(&monitor) {
-                Ok(sess) => {
-                    session = Some(sess);
-                    shared.set_capture_status(format!("{} · capturing", monitor.label()));
-                    last_capture_at = Instant::now() - Duration::from_secs(1);
-                    next_frame_at = Instant::now();
-                }
-                Err(err) => {
-                    shared.set_capture_error(format!("Capture init failed: {err}"));
-                    std::thread::sleep(Duration::from_millis(250));
-                    continue;
+            let mut init_error = None;
+            for panel in &new_layout.panels {
+                match CaptureSession::new(&panel.monitor) {
+                    Ok(sess) => sessions.push(sess),
+                    Err(err) => {
+                        init_error = Some(err);
+                        break;
+                    }
                 }
             }
+            if let Some(err) = init_error {
+                sessions.clear();
+                current_key = None;
+                shared.set_capture_error(format!("Capture init failed: {err}"));
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            shared.set_capture_status(layout_capture_status(&new_layout));
+            layout = Some(new_layout);
+            last_capture_at = Instant::now() - Duration::from_secs(1);
+            next_frame_at = Instant::now();
         }
 
         // Sample the real OS cursor (read-only) for hot-tile scheduling and
@@ -699,12 +787,10 @@ pub fn run_capture(shared: Arc<AppShared>) {
         let cursor_now = Instant::now();
         let has_stream_clients = shared.stream_tx.receiver_count() > 0;
         let mut cursor_moved = false;
-        if let (Some(sess), Some(idx)) = (session.as_ref(), current_idx) {
-            if let Some(monitor) = shared.monitors.get(idx) {
-                cursor_moved = shared
-                    .input
-                    .update_cursor_position(monitor, sess.cursor_position());
-            }
+        if let (Some(sess), Some(active_layout)) = (sessions.first(), layout.as_ref()) {
+            cursor_moved = shared
+                .input
+                .update_cursor_position_layout(active_layout, sess.cursor_position());
         }
         if cursor_moved && has_stream_clients && cursor_now < next_frame_at {
             next_frame_at = cursor_now;
@@ -713,7 +799,7 @@ pub fn run_capture(shared: Arc<AppShared>) {
         // Conditions can become more urgent while we sleep (pen touch, cursor
         // motion, a new client, or a forced keyframe frame); pull the next
         // capture earlier.
-        if session.is_some() {
+        if !sessions.is_empty() {
             let recent = now.saturating_duration_since(last_change) < RECENT_CHANGE_WINDOW;
             let desired = desired_interval(&shared, pointer_input_fresh(&shared), recent);
             let candidate = last_capture_at + desired;
@@ -731,70 +817,144 @@ pub fn run_capture(shared: Arc<AppShared>) {
             // input/keyframe/visibility asks for one sooner, and keep a light
             // cursor poll cadence while clients are streaming.
             let mut wait_for = next_frame_at - now;
-            if has_stream_clients && session.is_some() {
+            if has_stream_clients && !sessions.is_empty() {
                 wait_for = wait_for.min(Duration::from_millis(CURSOR_POLL_MS));
             }
             wake_seen = shared.wait_capture_wake(wake_seen, wait_for);
             continue;
         }
 
-        let Some(monitor) = shared.monitors.get(wanted).cloned() else {
+        let Some(active_layout) = layout.as_ref() else {
             continue;
         };
-        let Some(sess) = session.as_ref() else {
+        if sessions.is_empty() {
             continue;
-        };
+        }
         let tick_start = Instant::now();
         last_capture_at = tick_start;
-        let surface = match sess.capture() {
-            Ok(Some(surface)) => surface,
-            Ok(None) => {
-                // All pooled surfaces are in flight (pipeline is behind): drop
-                // this tick without consuming a pending forced-capture request.
+        if active_layout.mode == DisplayMode::Single {
+            let Some(sess) = sessions.first() else {
+                continue;
+            };
+            let surface = match sess.capture() {
+                Ok(Some(surface)) => surface,
+                Ok(None) => {
+                    // All pooled surfaces are in flight (pipeline is behind): drop
+                    // this tick without consuming a pending forced-capture request.
+                    next_frame_at = Instant::now() + Duration::from_millis(3);
+                    continue;
+                }
+                Err(err) => {
+                    shared.set_capture_error(format!("Capture failed: {err}"));
+                    next_frame_at = Instant::now() + Duration::from_millis(250);
+                    continue;
+                }
+            };
+            // Consume the forced-capture flag only after a frame was captured, so a
+            // skipped or failed tick can never lose a wake-up/keyframe request.
+            let forced = shared.frames.take_force_capture();
+            frames_in_window += 1;
+            let changes = match last_published
+                .as_ref()
+                .filter(|f| f.width == active_layout.width && f.height == active_layout.height)
+            {
+                Some(prev) => ChangeMap::from_diff(
+                    prev.pixels(),
+                    surface.bytes(),
+                    active_layout.width,
+                    active_layout.height,
+                    TILE_SIZE,
+                ),
+                None => ChangeMap::all(active_layout.width, active_layout.height, TILE_SIZE),
+            };
+            let changed = changes.any();
+            if changed || forced {
+                last_change = Instant::now();
+                let frame = shared.frames.publish_captured(
+                    active_layout.width,
+                    active_layout.height,
+                    surface,
+                    changes,
+                );
+                last_published = Some(frame);
+                let had_error = shared
+                    .capture_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                if had_error {
+                    shared.set_capture_status(layout_capture_status(active_layout));
+                }
+            }
+            // If unchanged and not forced, dropping the surface returns it to the pool.
+        } else {
+            // Side by side: capture every panel, then compose into one canvas.
+            let mut surfaces = Vec::with_capacity(sessions.len());
+            let mut busy = false;
+            let mut failed = false;
+            for sess in &sessions {
+                match sess.capture() {
+                    Ok(Some(surface)) => surfaces.push(surface),
+                    Ok(None) => {
+                        busy = true;
+                        break;
+                    }
+                    Err(err) => {
+                        shared.set_capture_error(format!("Capture failed: {err}"));
+                        next_frame_at = Instant::now() + Duration::from_millis(250);
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed {
+                continue;
+            }
+            if busy {
                 next_frame_at = Instant::now() + Duration::from_millis(3);
                 continue;
             }
-            Err(err) => {
-                shared.set_capture_error(format!("Capture failed: {err}"));
+            // Consume the forced-capture flag only after every panel was captured.
+            let forced = shared.frames.take_force_capture();
+            frames_in_window += 1;
+            let sources: Vec<&[u8]> = surfaces.iter().map(|s| s.bytes()).collect();
+            let mut composed = Vec::new();
+            if let Err(err) = compose_side_by_side(active_layout, &sources, &mut composed) {
+                shared.set_capture_error(format!("Compose failed: {err}"));
                 next_frame_at = Instant::now() + Duration::from_millis(250);
                 continue;
             }
-        };
-        // Consume the forced-capture flag only after a frame was captured, so a
-        // skipped or failed tick can never lose a wake-up/keyframe request.
-        let forced = shared.frames.take_force_capture();
-        frames_in_window += 1;
-        let changes = match last_published
-            .as_ref()
-            .filter(|f| f.width == monitor.width && f.height == monitor.height)
-        {
-            Some(prev) => ChangeMap::from_diff(
-                prev.pixels(),
-                surface.bytes(),
-                monitor.width,
-                monitor.height,
-                TILE_SIZE,
-            ),
-            None => ChangeMap::all(monitor.width, monitor.height, TILE_SIZE),
-        };
-        let changed = changes.any();
-        if changed || forced {
-            last_change = Instant::now();
-            let frame =
-                shared
-                    .frames
-                    .publish_captured(monitor.width, monitor.height, surface, changes);
-            last_published = Some(frame);
-            let had_error = shared
-                .capture_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some();
-            if had_error {
-                shared.set_capture_status(format!("{} · capturing", monitor.label()));
+            let changes = match last_published
+                .as_ref()
+                .filter(|f| f.width == active_layout.width && f.height == active_layout.height)
+            {
+                Some(prev) => ChangeMap::from_diff(
+                    prev.pixels(),
+                    &composed,
+                    active_layout.width,
+                    active_layout.height,
+                    TILE_SIZE,
+                ),
+                None => ChangeMap::all(active_layout.width, active_layout.height, TILE_SIZE),
+            };
+            let changed = changes.any();
+            if changed || forced {
+                last_change = Instant::now();
+                let frame =
+                    shared
+                        .frames
+                        .publish(active_layout.width, active_layout.height, composed);
+                last_published = Some(frame);
+                let had_error = shared
+                    .capture_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                if had_error {
+                    shared.set_capture_status(layout_capture_status(active_layout));
+                }
             }
         }
-        // If unchanged and not forced, dropping the surface returns it to the pool.
         let spent = tick_start.elapsed();
         let recent = last_change.elapsed() < RECENT_CHANGE_WINDOW;
         let interval = desired_interval(&shared, pointer_input_fresh(&shared), recent);
@@ -1084,5 +1244,55 @@ mod tests {
         );
         assert!(!cursor_shared.input.cursor_snapshot().active);
         assert!(!pointer_input_fresh(&cursor_shared));
+    }
+
+    #[test]
+    fn side_by_side_composition_places_panels_and_pads_shorter_display() {
+        let left = crate::monitors::MonitorInfo {
+            index: 0,
+            device: "LEFT".into(),
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            primary: true,
+        };
+        let right = crate::monitors::MonitorInfo {
+            index: 1,
+            device: "RIGHT".into(),
+            x: 2,
+            y: 0,
+            width: 2,
+            height: 3,
+            primary: false,
+        };
+        let layout = DisplayLayout::side_by_side(&[right, left]);
+        assert_eq!(layout.width, 4);
+        assert_eq!(layout.height, 3);
+        assert_eq!(layout.panels[0].monitor.index, 0);
+        assert_eq!(layout.panels[0].x, 0);
+        assert_eq!(layout.panels[1].monitor.index, 1);
+        assert_eq!(layout.panels[1].x, 2);
+
+        let left_src = vec![10u8, 20, 30, 255].repeat(2 * 2);
+        let right_src = vec![40u8, 50, 60, 255].repeat(2 * 3);
+        let mut out = Vec::new();
+        compose_side_by_side(&layout, &[&left_src, &right_src], &mut out).unwrap();
+        assert_eq!(out.len(), 4 * 3 * 4);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 4 + x) * 4;
+            [out[o], out[o + 1], out[o + 2], out[o + 3]]
+        };
+        assert_eq!(px(0, 0), [10, 20, 30, 255]);
+        assert_eq!(px(1, 1), [10, 20, 30, 255]);
+        // Shorter left panel: uncovered bottom row is opaque black.
+        assert_eq!(px(0, 2), [0, 0, 0, 255]);
+        assert_eq!(px(1, 2), [0, 0, 0, 255]);
+        // Right panel spans all three rows.
+        assert_eq!(px(2, 0), [40, 50, 60, 255]);
+        assert_eq!(px(3, 2), [40, 50, 60, 255]);
+
+        assert!(compose_side_by_side(&layout, &[&left_src], &mut out).is_err());
+        assert!(compose_side_by_side(&layout, &[&[0u8; 4], &right_src], &mut out).is_err());
     }
 }

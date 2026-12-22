@@ -12,7 +12,9 @@ capture and mouse/keyboard input.
 | Desktop app / tray / single-instance | Rune + Win32 tray | Rune + D-Bus tray (desktop portal; needs a session bus) | Rune where supported |
 | Display enumeration | Win32 `EnumDisplayMonitors`, per-monitor DPI aware | RandR 1.5 monitor objects; falls back to the X screen root | Placeholder 1920×1080 monitor |
 | Screen capture | Pooled top-down DIB sections: `BitBlt` + cursor composite direct into mapped pixels, no `GetDIBits` copy, two-surface pool, zero per-frame heap allocation in the native hot path | X11 `GetImage` of the root window per monitor; TrueColor 16/32 bpp conversion to BGRA (fast path for standard 32-bit BGRX). Allocates a fresh image buffer per captured frame | Placeholder returns a clear error |
+| Display selection / side-by-side | Shared `DisplayLayout`: one monitor or a top-aligned composite of all displays (capture sessions per panel, composed BGRA frame) | Same shared layout and composition over RandR root rectangles | Same shared layout (placeholder monitor) |
 | Pointer/wheel input injection | `SendInput` absolute pointer over the whole virtual desktop + wheel | XTest extension (`XTestFakeInput`) absolute root coordinates + buttons 4–7 | Placeholder reports "not implemented" |
+| Native touch injection (Remote mode) | `InjectTouchInput`: up to 10 contacts, complete multi-contact frames, `TOUCH_FEEDBACK_NONE`, pressure + contact area + orientation | Not available (XTest has no touch injection); the PWA keeps mouse/wheel fallback gestures | Placeholder reports "not implemented" |
 | Keyboard input injection | `SendInput` virtual keys/shortcuts + `KEYEVENTF_UNICODE` text | XTest key events via current keymap + spare-keycode remap for Unicode text | Placeholder reports "not implemented" |
 | Cursor in stream | Composited by GDI | Not composited yet | — |
 | Cursor hot-tile focus | Visible cursor from `GetCursorInfo`, read-only | Root pointer from X11 `QueryPointer`, read-only | Inactive (no cursor focus) |
@@ -41,8 +43,14 @@ hot tiles are scored against both the pen and the real cursor (both
 extrapolated 60 ms ahead), downscaled tile updates crop-resize only dirty
 destination tiles, each WebSocket reader is decoupled from its stream writer,
 and the TLS listener sets `TCP_NODELAY` on accepted sockets before the rustls
-handshake. Remote-control `key`/`text`/`scroll` messages go through the same
-InputHub and pause switch as pointer input.
+handshake. Remote-control `key`/`text`/`scroll` and native `touch` messages go
+through the same InputHub and pause switch as pointer input. Display switching
+and side-by-side composition are shared: any connected browser (top-bar screen
+picker), the PC window or `PENCILBRIDGE_MONITOR` selects the monitor/mode, the
+shared state broadcasts a `display` message to every client, and pointer, touch
+and cursor-focus coordinates map through the active `DisplayLayout`. The PWA
+keyboard accessory bar (visible draft text plus scrollable special-key strip)
+and background pinch-zoom are client-side behaviour shared by both platforms.
 
 ### Linux backend details and current limits
 
@@ -56,7 +64,15 @@ InputHub and pause switch as pointer input.
   monitor picker matches the desktop layout. `x`/`y` are X root coordinates and
   input uses those same root coordinates. If RandR returns no monitors, the
   whole X root is a single monitor. If every monitor reports non-primary, the
-  first one is promoted so "primary first" ordering remains true.
+  first one is promoted so "primary first" ordering remains true. Side-by-side
+  mode runs one X11 `CaptureSession` per panel and composes their BGRA frames
+  into the shared horizontal canvas, exactly as on Windows.
+- **No native touch:** XTest can only inject pointer, button, key and wheel
+  events, so the Linux sink keeps the default `supports_touch() == false` and
+  `hello.native_touch` is `false`. The PWA then uses its mouse/wheel Remote
+  mode gestures (tap, hold right-click, drag, two-finger wheel scroll, Scroll
+  tool); inside-canvas pinch on Linux keeps the existing local zoom/pan
+  behaviour, while pinching the black area always zooms the local view.
 - **Pixel formats:** the root visual is inspected at session start. The common
   32-bit little-endian BGRX layout is passed through without per-pixel work;
   32-bit MSB-first, 16-bit RGB565 and other contiguous-mask layouts are
@@ -103,6 +119,19 @@ InputHub and pause switch as pointer input.
   notch). Keyboard shortcuts/keys use virtual keys with modifier down/key/up
   batches (extended-key flag for navigation keys); literal text uses
   `KEYEVENTF_UNICODE` code units, with newlines/tabs mapped to Enter/Tab.
+- **Native touch (Remote mode):** `SendInputSink::supports_touch()` is `true`.
+  The first touch frame lazily calls `InitializeTouchInjection(10, TOUCH_FEEDBACK_NONE)`
+  once (failure is cached and reported through `InputHub::last_error`). Each
+  `send_touch` call builds a `POINTER_TOUCH_INFO` for every active contact — type
+  `PT_TOUCH`, physical virtual-desktop pixel coordinates, contact rect ±2 px,
+  `TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE`,
+  orientation 90°, pressure scaled to 0–32000 — and submits them in a single
+  `InjectTouchInput` call. Windows requires every active contact in each call:
+  Down = `DOWN|INRANGE|INCONTACT`, Move = `UPDATE|INRANGE|INCONTACT`,
+  Up = `UP`, Cancel = `UP|CANCELED`. InputHub owns the contact-slot bookkeeping
+  (`MAX_TOUCH_CONTACTS = 10`), lifts all contacts when input is paused, the client
+  disconnects or the display/mode changes, and tests validate the pure
+  `POINTER_TOUCH_INFO` conversion without ever injecting real touch.
 - Cursor focus calls `GetCursorInfo` in the capture session for a visible
   cursor hotspot; it is read-only and matches what GDI composites into the
   stream.
@@ -158,8 +187,13 @@ pub fn default_sink() -> Arc<dyn MouseSink>;
 `virtual_screen(&self) -> (i32, i32, i32, i32)` (left, top, width, height). It
 also has optional `send_key(&KeyInput)`, `send_text(&str)` and
 `send_scroll(dx, dy)` methods; their defaults return a clear error for
-backends without keyboard/wheel support. `KeyInput` carries the browser
-`key`, optional physical `code`, and ctrl/alt/shift/meta booleans. A
+backends without keyboard/wheel support. For native touch it has
+`supports_touch() -> bool` (default `false`, advertised to browsers as
+`hello.native_touch`) and `send_touch(&[TouchContact])` (default error).
+`TouchContact` carries a backend slot `id` (0..MAX_TOUCH_CONTACTS), physical
+pixel `x`/`y`, `pressure` (0..1) and a `TouchPhase` of `Down`/`Move`/`Up`/`Cancel`;
+each call receives the complete frame of active contacts. `KeyInput` carries
+the browser `key`, optional physical `code`, and ctrl/alt/shift/meta booleans. A
 `MouseEvent` carries `flags: u32`, `dx: i32`, `dy: i32`. Flags are portable
 constants in `src/input.rs`:
 
